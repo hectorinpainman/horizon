@@ -38,13 +38,18 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p dist/programs
-          cp web/* dist/
+          cp web/*.html web/*.js web/*.mjs dist/
           cp core/target/wasm32-unknown-unknown/release/horizon_core.wasm dist/
           cp programs/*.bin dist/programs/
           mkdir -p dist/os && cp os/disk.img dist/os/
           ls -lR dist
       - name: JIT correctness and speed (Node / V8)
         run: node web/test.mjs dist
+      - name: GPU renderers in headless Chromium (WebGL2, WebGPU vs software)
+        run: |
+          pip install -q playwright
+          python -m playwright install --with-deps chromium > /dev/null
+          python tools/browser_test.py dist
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

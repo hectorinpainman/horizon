@@ -10,6 +10,8 @@
 ;
 ; Syscalls (rax = number): 0 exit(code)  1 write(buf, len)  2 ticks()
 ;                          3 getkey()    4 clock_us()        5 sleep(ticks)
+;                          6 gpu_submit(cmds, len) -> GPU error code
+;                          7 net_send(frame, len)  8 net_recv(buf, max) -> length
 bits 64
 org 0x100000
 
@@ -308,6 +310,12 @@ syscall_entry:
     je .clock
     cmp rax, 5
     je .sleep
+    cmp rax, 6
+    je .gpu
+    cmp rax, 7
+    je .nsend
+    cmp rax, 8
+    je .nrecv
     mov rax, -1
     jmp .ret
 .exit:
@@ -363,11 +371,81 @@ syscall_entry:
     cmp [ticks], rdx
     jb .sl
     xor eax, eax
+.gpu:                                       ; devices use the current page tables,
+    call user_range                         ; so user pointers can be passed on
+    jc .ret
+    mov dx, 0x404
+    mov rax, rdi
+    shr rax, 32
+    out dx, eax
+    mov dx, 0x400
+    mov eax, edi
+    out dx, eax
+    mov dx, 0x401
+    mov eax, esi
+    out dx, eax
+    mov dx, 0x402
+    in eax, dx
+    jmp .ret
+.nsend:
+    call user_range
+    jc .ret
+    mov dx, 0x504
+    mov rax, rdi
+    shr rax, 32
+    out dx, eax
+    mov dx, 0x500
+    mov eax, edi
+    out dx, eax
+    mov dx, 0x501
+    mov eax, esi
+    out dx, eax
+    xor eax, eax
+    jmp .ret
+.nrecv:
+    call user_range
+    jc .ret
+    mov dx, 0x502
+    in eax, dx
+    test eax, eax
+    jz .ret                                 ; nothing waiting
+    cmp rax, rsi
+    ja .toolong
+    push rax
+    mov dx, 0x507
+    mov rax, rdi
+    shr rax, 32
+    out dx, eax
+    mov dx, 0x503
+    mov eax, edi
+    out dx, eax
+    pop rax
+    jmp .ret
+.toolong:
+    mov rax, -1
 .ret:
     pop r11
     pop rcx
     mov rsp, [user_rsp]
     o64 sysret
+
+; Is [rdi, rdi + rsi) inside the user area? CF set (and rax = -1) if not.
+user_range:
+    mov rax, USER_VA
+    cmp rdi, rax
+    jb .bad
+    lea rax, [rdi + rsi]
+    cmp rax, rdi
+    jb .bad
+    mov rdx, USER_VA + 0x200000
+    cmp rax, rdx
+    ja .bad
+    clc
+    ret
+.bad:
+    mov rax, -1
+    stc
+    ret
 
 ; ---- interrupts -----------------------------------------------------------
 irq_timer:

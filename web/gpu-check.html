@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>HorizonGPU check</title></head>
+<body>
+<p>Boots the test OS, then draws the cube's last frame with the software
+renderer, WebGL2 and WebGPU and compares them. Used by tools/browser_test.py.</p>
+<pre id="out">running…</pre>
+<script type="module">
+import { loadCore, Machine } from './horizon.js';
+import { snapshot, SoftwareRenderer, WebGL2Renderer, WebGPURenderer, compare } from './gpu.js';
+const W = 320, H = 200, result = {};
+const canvas = () => Object.assign(document.createElement('canvas'), { width: W, height: H });
+try {
+  const ex = await loadCore('horizon_core.wasm');
+  const m = new Machine(ex, { ram: 16 << 20, jit: true });
+  m.boot(new Uint8Array(await (await fetch('os/disk.img')).arrayBuffer()));
+  let st = 0;
+  while (st === 0) st = m.run(1000);
+  result.status = st;
+  result.frames = Number(ex.hz_gpu_frames());
+  const sw = new SoftwareRenderer(canvas(), ex).pixels();
+  const s = snapshot(ex); // views into wasm memory: no more core calls after this
+  result.coverage = sw.reduce((n, v, i) => n + (i % 4 === 0 && (sw[i] !== 0x10 || sw[i + 1] !== 0x18) ? 1 : 0), 0);
+  for (const [name, make] of [['webgl2', async c => new WebGL2Renderer(c)], ['webgpu', c => WebGPURenderer.create(c)]]) {
+    try {
+      const r = await make(canvas());
+      let px;
+      if (name === 'webgl2') { r.render(s); px = r.pixels(); } else px = await r.pixels(s);
+      result[name] = compare(px, sw);
+      document.body.append(r.canvas);
+    } catch (e) {
+      result[name] = { error: String(e.message || e) };
+    }
+  }
+} catch (e) {
+  result.error = String(e.stack || e);
+}
+window.__result = result;
+document.getElementById('out').textContent = JSON.stringify(result, null, 2);
+</script>
+</body>
+</html>

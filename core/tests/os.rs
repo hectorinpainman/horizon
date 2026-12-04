@@ -27,7 +27,7 @@ fn boots_and_runs_every_program() {
     assert!(out.contains("Hello from ring 3 on HORIZON!"));
     assert!(out.contains("2880067194370816120")); // fib(90)
     assert!(out.contains("Checksum: 17609137766154202583"));
-    assert!(out.contains("All 6 programs finished"));
+    assert!(out.contains("All 8 programs finished"));
 }
 
 #[test]
@@ -58,4 +58,37 @@ fn framebuffer_and_timer() {
     let out = output(&m);
     let ticks: u64 = out.rsplit("Timer ticks: ").next().unwrap().split('.').next().unwrap().parse().unwrap();
     assert!(ticks > 120, "ticks {ticks}");
+}
+
+#[test]
+fn gpu_cube_and_network() {
+    let mut m = boot();
+    m.run(3_000_000_000);
+    let out = output(&m);
+    // HorizonGPU: 180 presented frames, a cube in the middle of the last one
+    let g = &m.dev.gpu;
+    assert_eq!(g.frames, 180, "{out}");
+    assert_eq!(g.error, 0);
+    assert_eq!((g.buffers.len(), g.textures.len(), g.frame.len()), (2, 1, 2));
+    let (w, h) = (320, 200);
+    let img = g.render(w, h);
+    let px = |x: usize, y: usize| &img[(y * w as usize + x) * 4..(y * w as usize + x) * 4 + 4];
+    let clear = [0x10, 0x18, 0x30, 0xff];
+    assert_eq!(px(2, 2), clear, "corner shows the clear colour");
+    assert_ne!(px(160, 100), clear, "the cube covers the centre");
+    let covered = img.chunks(4).filter(|p| *p != clear).count();
+    assert!((5_000..40_000).contains(&covered), "cube covers {covered} pixels");
+    if let Ok(path) = std::env::var("HORIZON_SAVE_FRAME") {
+        let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+        for p in img.chunks(4) {
+            ppm.extend_from_slice(&p[..3]);
+        }
+        std::fs::write(path, ppm).unwrap();
+    }
+    // network: every check passed, nothing malformed, one packet refused
+    assert!(out.contains("ping 10.0.2.2 ... ok, checksums verified"), "{out}");
+    assert!(out.contains("UDP echo 10.0.2.2:7 ... ok, checksums verified"));
+    assert!(out.contains("refused by the router: browsers cannot send raw UDP"));
+    let s = m.dev.net.stats;
+    assert_eq!((s.icmp, s.udp, s.blocked, s.bad_checksum), (1, 1, 1, 0));
 }

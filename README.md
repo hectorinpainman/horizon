@@ -14,8 +14,8 @@ swappable backends. It must run the same way on desktop browsers and on an iPad.
 | 1 | x86-64 interpreter running real 64-bit machine code | Done (integer subset) |
 | 2 | WebAssembly block translator (JIT), ≥3× the interpreter | Done (30× on the hot loop) |
 | 3 | Virtual computer: paging, interrupts, devices, storage | Done: boots a test OS from disk |
-| 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Next |
-| 5 | PE32+ loader and selected Win32 APIs | Planned |
+| 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Done: textured 3D cube, TCP/UDP loopback |
+| 5 | PE32+ loader and selected Win32 APIs | Next |
 
 ## The HORIZON machine (Milestone 3)
 
@@ -37,6 +37,30 @@ is x86-64, the devices are a few I/O ports (`core/src/devices.rs`).
 The JIT translates addresses through the same TLB, and a full OS run gives
 bit-identical results (memory, registers, instruction count) with the JIT
 on or off; CI checks this in both the Rust tests and Node.
+
+## Graphics and networking (Milestone 4)
+
+**HorizonGPU** (`core/src/gpu.rs`, `web/gpu.js`) is a virtual graphics card.
+Guest code writes a command list (buffers, RGBA textures, clear, draw
+indexed triangles with a 4x4 matrix, present) and rings a doorbell; the core
+validates it and keeps the GPU state. Three renderers draw that state:
+WebGPU, WebGL2 and a software rasteriser in Rust that runs anywhere and is
+the reference. Clip space follows Direct3D (depth 0..1), which is what
+Windows games will expect. CI renders the test OS's cube in headless
+Chromium and requires WebGL2 (and WebGPU where available) to match the
+software renderer.
+
+**Networking** (`core/src/net.rs`): the guest's network card is connected to
+a virtual router (gateway 10.0.2.2, guest 10.0.2.15) with ARP, ICMP echo,
+UDP echo and a TCP echo service with connection-state tracking. Every
+IPv4/ICMP/UDP/TCP checksum is verified. Traffic for the internet is refused
+with ICMP "administratively prohibited" and a logged reason: a web page
+cannot open raw TCP/UDP sockets, so outside connectivity will only exist for
+what browser transports (fetch, WebSocket, WebRTC) can carry.
+
+The test OS gains `cube` (spinning textured cube; 16.16 fixed-point maths in
+x86 code) and `net` (builds raw frames, computes checksums, pings, UDP echo,
+and confirms that UDP to 8.8.8.8 is refused).
 
 ## Windows compatibility levels (plan for Milestone 5)
 
@@ -61,7 +85,7 @@ core/       Rust engine (cpu.rs, memory.rs), WASM exports in lib.rs
   tests/    instruction tests and end-to-end program tests
 programs/   x86-64 test programs (NASM); output goes to debug port 0xE9
 os/         test kernel and ring-3 programs; build.sh makes os/disk.img
-tools/      mkdisk.py: builds HORIZON disk images
+tools/      mkdisk.py (disk images), gen_sintab.py, browser_test.py (GPU check)
 web/        browser front end: machine viewer + capability report
   horizon.js  runtime shared by the page and the Node test (JIT dispatch)
   test.mjs    CI check: JIT vs interpreter, correctness and speed

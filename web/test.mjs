@@ -73,7 +73,7 @@ for (const r of os) if (r.st !== 1) osProblems.push('stopped with ' + STATUS[r.s
 if (oi.out !== oj.out) osProblems.push('output differs');
 if (oi.icount !== oj.icount) osProblems.push(`icount ${oi.icount} vs ${oj.icount}`);
 if (oi.regs.some((v, i) => v !== oj.regs[i])) osProblems.push('registers differ');
-for (const want of ['Hello from ring 3 on HORIZON!', 'Checksum: 17609137766154202583', '[killed: exception 14', '[killed: exception 13', 'All 6 programs finished'])
+for (const want of ['Hello from ring 3 on HORIZON!', 'Checksum: 17609137766154202583', '[killed: exception 14', '[killed: exception 13', 'All 8 programs finished'])
   if (!oj.out.includes(want)) osProblems.push('missing: ' + want);
 if (oj.out.includes('SECURITY FAILURE')) osProblems.push('protection failed');
 console.log(oj.out);

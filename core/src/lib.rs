@@ -3,6 +3,8 @@
 //! * `cpu`: interpreter, MMU/TLB, privilege levels, interrupts
 //! * `jit`: x86-64 to WebAssembly block translator
 //! * `devices`: timer, disk, framebuffer, keyboard, clock, power
+//! * `gpu`: HorizonGPU command processing and software renderer
+//! * `net`: virtual network card and router
 //! * `memory`: guest physical RAM
 //!
 //! The `extern "C"` functions at the bottom are the WebAssembly interface
@@ -10,8 +12,10 @@
 
 pub mod cpu;
 pub mod devices;
+pub mod gpu;
 pub mod jit;
 pub mod memory;
+pub mod net;
 
 use cpu::{Cpu, Exception, IF};
 use devices::{Devices, IRQ_KEYBOARD, IRQ_TIMER};
@@ -68,9 +72,38 @@ impl Machine {
         }
     }
 
+    /// Do work that devices were asked to do by a port write (GPU command
+    /// lists, network frames). They access memory through the MMU.
+    fn device_ops(&mut self) {
+        let (cpu, mem, dev) = (&mut self.cpu, &mut self.mem, &mut self.dev);
+        if let Some((va, len)) = dev.gpu_doorbell.take() {
+            match read_virt(cpu, mem, va, len as usize) {
+                Some(cmd) => {
+                    dev.gpu.submit(&cmd, &mut |a, l| read_virt(cpu, mem, a, l));
+                }
+                None => dev.gpu.error = gpu::ERR_BAD_ADDRESS,
+            }
+        }
+        if let Some((va, len)) = dev.net_tx.take() {
+            if (14..=net::MTU as u64 + 14).contains(&len) {
+                if let Some(frame) = read_virt(cpu, mem, va, len as usize) {
+                    dev.net.handle(&frame);
+                }
+            }
+        }
+        if let Some(va) = dev.net_rx.take() {
+            if let Some(frame) = dev.net.rx.front() {
+                if write_virt(cpu, mem, va, frame) {
+                    dev.net.rx.pop_front();
+                }
+            }
+        }
+    }
+
     /// Advance devices and deliver pending interrupts. Returns false if the
     /// CPU is idle and only input can wake it.
     pub fn service(&mut self) -> bool {
+        self.device_ops();
         loop {
             if self.dev.power_off {
                 self.last = Some(Exception::Halt);
@@ -222,6 +255,40 @@ impl Machine {
     pub fn code_gen(&self) -> u64 {
         self.mem.code_gen + self.cpu.map_gen
     }
+}
+
+/// Read guest memory at a virtual address (current page tables, current
+/// privilege). None if any page is not readable.
+pub fn read_virt(cpu: &mut Cpu, mem: &mut Memory, va: u64, len: usize) -> Option<Vec<u8>> {
+    if len > 16 << 20 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut a = va;
+    while out.len() < len {
+        let chunk = (4096 - (a & 0xfff) as usize).min(len - out.len());
+        let pa = cpu.translate(mem, a, cpu::Acc::Read).ok()?;
+        out.extend_from_slice(mem.slice(pa, chunk).ok()?);
+        a = a.wrapping_add(chunk as u64);
+    }
+    Some(out)
+}
+
+/// Write guest memory at a virtual address. False if any page is not
+/// writable (nothing is written then).
+pub fn write_virt(cpu: &mut Cpu, mem: &mut Memory, va: u64, data: &[u8]) -> bool {
+    let mut pas = Vec::new();
+    let (mut a, mut done) = (va, 0);
+    while done < data.len() {
+        let chunk = (4096 - (a & 0xfff) as usize).min(data.len() - done);
+        match cpu.translate(mem, a, cpu::Acc::Write) {
+            Ok(pa) => pas.push((pa, done, chunk)),
+            Err(_) => return false,
+        }
+        a = a.wrapping_add(chunk as u64);
+        done += chunk;
+    }
+    pas.into_iter().all(|(pa, o, n)| mem.load(pa, &data[o..o + n]).is_ok())
 }
 
 // ---------------- WebAssembly interface ----------------
@@ -429,4 +496,60 @@ pub extern "C" fn hz_fb_h() -> u32 {
 #[no_mangle]
 pub extern "C" fn hz_cpl() -> u32 {
     m().cpu.cpl as u32
+}
+
+// ---- Milestone 4: GPU and network ----
+
+static SNAP: Buf = Buf(std::cell::UnsafeCell::new(Vec::new()));
+static SW: Buf = Buf(std::cell::UnsafeCell::new(Vec::new()));
+
+/// Serialise the visible GPU state (see `Gpu::snapshot`); returns a pointer
+/// to u32 words. Length in words: `hz_gpu_snapshot_len`.
+#[no_mangle]
+pub extern "C" fn hz_gpu_snapshot() -> *const u8 {
+    let words = m().dev.gpu.snapshot();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    unsafe { *SNAP.0.get() = bytes };
+    unsafe { (*SNAP.0.get()).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_gpu_snapshot_len() -> u32 {
+    unsafe { ((*SNAP.0.get()).len() / 4) as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_gpu_frames() -> u64 {
+    m().dev.gpu.frames
+}
+
+/// Software-render the visible frame; returns a pointer to w*h RGBA bytes.
+#[no_mangle]
+pub extern "C" fn hz_gpu_render(w: u32, h: u32) -> *const u8 {
+    let img = m().dev.gpu.render(w.min(4096), h.min(4096));
+    unsafe { *SW.0.get() = img };
+    unsafe { (*SW.0.get()).as_ptr() }
+}
+
+/// Network counters: 0 frames in, 1 frames out, 2 bad checksums, 3 ARP,
+/// 4 ICMP, 5 UDP, 6 TCP, 7 blocked (no browser transport).
+#[no_mangle]
+pub extern "C" fn hz_net_stat(i: u32) -> u64 {
+    let s = m().dev.net.stats;
+    [s.frames_in, s.frames_out, s.bad_checksum, s.arp, s.icmp, s.udp, s.tcp, s.blocked].get(i as usize).copied().unwrap_or(0)
+}
+
+static NOTE: Buf = Buf(std::cell::UnsafeCell::new(Vec::new()));
+
+/// The router's latest note (UTF-8), e.g. why traffic was refused.
+#[no_mangle]
+pub extern "C" fn hz_net_note() -> *const u8 {
+    let s = m().dev.net.log.last().cloned().unwrap_or_default();
+    unsafe { *NOTE.0.get() = s.into_bytes() };
+    unsafe { (*NOTE.0.get()).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_net_note_len() -> u32 {
+    unsafe { (*NOTE.0.get()).len() as u32 }
 }

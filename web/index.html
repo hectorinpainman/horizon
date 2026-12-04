@@ -44,7 +44,8 @@ button.go{background:var(--ink);color:var(--panel);border-color:var(--ink)}
 button:disabled{opacity:.45;cursor:default}
 button:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
 #fb{display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
-#fb[hidden]{display:none}
+#gpu{display:block;width:100%;aspect-ratio:8/5;background:#000;border-radius:8px;margin-bottom:10px}
+#fb[hidden],#gpu[hidden]{display:none}
 pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .st{margin-top:10px;color:var(--soft)}
 .flags span{display:inline-block;min-width:34px;text-align:center;border:1px solid var(--line);border-radius:5px;margin:6px 4px 0 0;padding:1px 4px;color:var(--soft)}
@@ -84,10 +85,12 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       <div class="mono flags" id="flags"></div>
       <p class="st" id="status">Loading the core…</p>
       <p class="st mono" id="jitStats"></p>
+      <p class="st mono" id="gpuInfo"></p>
     </div>
     <div class="pan">
       <h2 style="font-size:20px;margin-bottom:10px">Screen and console</h2>
       <canvas id="fb" width="320" height="200" hidden></canvas>
+      <canvas id="gpu" width="640" height="400" hidden></canvas>
       <pre class="mono" id="out"></pre>
     </div>
   </div>
@@ -114,6 +117,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
 
 <script type="module">
 import { loadCore, Machine, STATUS, REG_NAMES } from './horizon.js';
+import { snapshot, createRenderer } from './gpu.js';
 {
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -145,7 +149,7 @@ async function loadProgram() {
     bin = new Uint8Array(await (await fetch('programs/' + name + '.bin')).arrayBuffer());
     m.load(bin);
   }
-  $('fb').hidden = true;
+  $('fb').hidden = true; $('gpu').hidden = true; drawnFrames = 0; $('gpuInfo').textContent = '';
   $('out').textContent = '';
   prev = []; render(); $('mips').textContent = '0.0'; $('jitStats').textContent = '';
   $('step').disabled = false;
@@ -167,8 +171,24 @@ function render() {
     $('jitStats').textContent = s.blocks + ' blocks translated · ' + s.calls.toLocaleString() + ' block runs · ' + s.compileMs.toFixed(1) + ' ms compiling' + (s.flushes ? ' · ' + s.flushes + ' code rewrites' : '');
   }
 }
-let img = null;
+let img = null, renderer = null, rendererBusy = null, drawnFrames = 0;
+async function getRenderer() {
+  if (!renderer && !rendererBusy) rendererBusy = createRenderer($('gpu'), ex).then(r => (renderer = r));
+  return rendererBusy;
+}
 function drawScreen() {
+  const frames = Number(ex.hz_gpu_frames());
+  if (frames > 0) {
+    // HorizonGPU output replaces the plain framebuffer
+    if (!renderer) { getRenderer(); return; }
+    if (frames !== drawnFrames) {
+      drawnFrames = frames;
+      $('gpu').hidden = false; $('fb').hidden = true;
+      renderer.render(snapshot(ex));
+      $('gpuInfo').textContent = 'HorizonGPU via ' + renderer.name + ' · frame ' + frames;
+    }
+    return;
+  }
   const fb = m.framebuffer();
   const c = $('fb');
   if (!fb) return;

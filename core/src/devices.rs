@@ -18,10 +18,24 @@
 //! | 0x1F3 out/in   | disk         | command 1 = read, 2 = write / status 0 = ok      |
 //! | 0x1F4 in       | disk         | disk size in sectors                             |
 //! | 0x300-0x303 out| framebuffer  | address, width, height, enable (32-bit BGRA)     |
+//! | 0x400/0x404 out| GPU          | command list address, low/high 32 bits           |
+//! | 0x401 out      | GPU          | command list length in bytes: run it (doorbell)  |
+//! | 0x402/0x403 in | GPU          | last error / frames presented                    |
+//! | 0x500/0x504 out| network      | frame to send: address low/high                  |
+//! | 0x501 out      | network      | length of that frame: send it                    |
+//! | 0x502 in       | network      | length of the next received frame (0 = none)     |
+//! | 0x507/0x503 out| network      | receive the next frame to this address (high, then low) |
+//! | 0x506 in       | network      | received frames waiting                          |
 //! | 0xF4 out       | power        | power off                                        |
+//!
+//! The GPU and network card read and write guest memory through the CPU's
+//! current page tables, so programs can pass ordinary pointers. Their work
+//! is done by the machine right after the port write (see `Machine::service`).
 
 use crate::cpu::Io;
+use crate::gpu::Gpu;
 use crate::memory::Memory;
+use crate::net::Net;
 use std::collections::VecDeque;
 
 pub const SECTOR: usize = 512;
@@ -46,6 +60,17 @@ pub struct Devices {
     pub fb_h: u32,
     pub fb_on: bool,
     pub power_off: bool,
+    pub gpu: Gpu,
+    gpu_addr: u64,
+    /// GPU command list waiting to run: (address, length).
+    pub gpu_doorbell: Option<(u64, u64)>,
+    pub net: Net,
+    tx_addr: u64,
+    rx_addr_hi: u64,
+    /// Frame to send: (address, length).
+    pub net_tx: Option<(u64, u64)>,
+    /// Address to receive the next frame into.
+    pub net_rx: Option<u64>,
 }
 
 impl Devices {
@@ -89,6 +114,10 @@ impl Io for Devices {
             0x64 => !self.keys.is_empty() as u64,
             0x1F3 => self.disk_status,
             0x1F4 => (self.disk.len() / SECTOR) as u64,
+            0x402 => self.gpu.error as u64,
+            0x403 => self.gpu.frames & 0xffff_ffff,
+            0x502 => self.net.rx.front().map_or(0, |f| f.len()) as u64,
+            0x506 => self.net.rx.len() as u64,
             _ => 0xffff_ffff,
         }
     }
@@ -110,6 +139,14 @@ impl Io for Devices {
             0x302 => self.fb_h = v as u32,
             0x303 => self.fb_on = v != 0,
             0xF4 => self.power_off = true,
+            0x400 => self.gpu_addr = (self.gpu_addr & !0xffff_ffff) | v,
+            0x404 => self.gpu_addr = (self.gpu_addr & 0xffff_ffff) | (v << 32),
+            0x401 => self.gpu_doorbell = Some((self.gpu_addr, v)),
+            0x500 => self.tx_addr = (self.tx_addr & !0xffff_ffff) | v,
+            0x504 => self.tx_addr = (self.tx_addr & 0xffff_ffff) | (v << 32),
+            0x501 => self.net_tx = Some((self.tx_addr, v)),
+            0x507 => self.rx_addr_hi = v,
+            0x503 => self.net_rx = Some((self.rx_addr_hi << 32) | v),
             _ => {}
         }
     }
