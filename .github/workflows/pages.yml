@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q nasm
       - name: Assemble test programs
         working-directory: programs
-        run: for p in fib primes bench; do nasm -f bin $p.asm -o $p.bin; done
+        run: for p in fib primes bench smc; do nasm -f bin $p.asm -o $p.bin; done
       - name: Test core
         working-directory: core
         run: cargo test --release
@@ -40,6 +40,8 @@ jobs:
           cp core/target/wasm32-unknown-unknown/release/horizon_core.wasm dist/
           cp programs/*.bin dist/programs/
           ls -lR dist
+      - name: JIT correctness and speed (Node / V8)
+        run: node web/test.mjs dist
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

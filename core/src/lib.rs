@@ -5,6 +5,7 @@
 //! by `web/`; they need no bindings generator.
 
 pub mod cpu;
+pub mod jit;
 pub mod memory;
 
 use cpu::{Cpu, Exception};
@@ -34,6 +35,17 @@ impl Machine {
             return self.status();
         }
         if let Err(e) = self.cpu.run(&mut self.mem, max) {
+            self.last = Some(e);
+        }
+        self.status()
+    }
+
+    /// Interpreter until a jump/call/return executes (or `max` instructions).
+    pub fn run_block(&mut self, max: u64) -> u32 {
+        if self.last.is_some() {
+            return self.status();
+        }
+        if let Err(e) = self.cpu.run_block(&mut self.mem, max) {
             self.last = Some(e);
         }
         self.status()
@@ -93,6 +105,50 @@ pub extern "C" fn hz_reset(entry: u64, stack: u64) {
 #[no_mangle]
 pub extern "C" fn hz_run(max: u32) -> u32 {
     m().run(max as u64)
+}
+
+#[no_mangle]
+pub extern "C" fn hz_run_block(max: u32) -> u32 {
+    m().run_block(max as u64)
+}
+
+/// Translate the block at `rip` into a WebAssembly module placed in the JIT
+/// buffer (read it at `hz_jit_ptr`). Returns its length, or 0 if the block
+/// cannot be translated.
+#[no_mangle]
+pub extern "C" fn hz_translate(rip: u64) -> u32 {
+    let mm = m();
+    let lay = jit::Layout {
+        cpu: &mm.cpu as *const cpu::Cpu as usize as u32,
+        ram: mm.mem.as_mut_ptr() as usize as u32,
+        ram_size: mm.mem.size() as u64,
+        pages: mm.mem.pages_ptr() as usize as u32,
+    };
+    match jit::translate(&mut mm.mem, rip, lay) {
+        Some(code) => {
+            unsafe { *JIT_BUF.0.get() = code };
+            jit_buf().len() as u32
+        }
+        None => 0,
+    }
+}
+
+struct Buf(std::cell::UnsafeCell<Vec<u8>>);
+unsafe impl Sync for Buf {}
+static JIT_BUF: Buf = Buf(std::cell::UnsafeCell::new(Vec::new()));
+fn jit_buf() -> &'static Vec<u8> {
+    unsafe { &*JIT_BUF.0.get() }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_jit_ptr() -> *const u8 {
+    jit_buf().as_ptr()
+}
+
+/// Changes whenever guest code that was translated is overwritten.
+#[no_mangle]
+pub extern "C" fn hz_code_gen() -> u64 {
+    m().mem.code_gen
 }
 
 #[no_mangle]

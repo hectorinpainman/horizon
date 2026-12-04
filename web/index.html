@@ -52,7 +52,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
   <div class="head">
     <div>
       <h1>HORIZON</h1>
-      <p>Browser-native x86-64 computer. Milestone 1: an interpreter written in Rust, compiled to WebAssembly, running real 64-bit machine code.</p>
+      <p>Browser-native x86-64 computer. Real 64-bit machine code, run by a Rust core in WebAssembly. Hot code is translated into native WebAssembly blocks on the fly (Milestone 2).</p>
     </div>
     <div class="mono" id="build">core: loading…</div>
   </div>
@@ -67,6 +67,11 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
           <option value="fib">fib: Fibonacci 0–90</option>
           <option value="primes">primes: sieve to 1,000,000</option>
           <option value="bench" selected>bench: 200M-instruction hot loop</option>
+          <option value="smc">smc: self-modifying code</option>
+        </select>
+        <select id="mode" aria-label="Execution mode">
+          <option value="jit" selected>JIT on</option>
+          <option value="interp">Interpreter only</option>
         </select>
         <button class="go" id="run" disabled>Run</button>
         <button id="step" disabled>Step</button>
@@ -75,6 +80,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       <div class="regs mono" id="regs"></div>
       <div class="mono flags" id="flags"></div>
       <p class="st" id="status">Loading the core…</p>
+      <p class="st mono" id="jitStats"></p>
     </div>
     <div class="pan">
       <h2 style="font-size:20px;margin-bottom:10px">Console (port 0xE9)</h2>
@@ -102,25 +108,21 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
   <p class="st" id="copyMsg"></p>
 </section>
 
-<script>
+<script type="module">
+import { loadCore, Machine, STATUS, REG_NAMES } from './horizon.js';
 {
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const NAMES = ['rax','rcx','rdx','rbx','rsp','rbp','rsi','rdi','r8','r9','r10','r11','r12','r13','r14','r15'];
 const FLAGS = [['CF',0],['PF',2],['ZF',6],['SF',7],['OF',11]];
-const STATUS = ['running','halted','page fault','invalid opcode','divide error'];
-const MEM = 4 * 1024 * 1024, LOAD = 0x1000n;
-let ex = null, mem = null, running = false, prev = [];
+const RAM = 4 * 1024 * 1024;
+let ex = null, m = null, running = false, prev = [];
 const hex = v => '0x' + v.toString(16).padStart(16, '0');
 
 /* ---------- machine ---------- */
-async function loadCore() {
+async function start() {
   try {
-    const r = await fetch('horizon_core.wasm');
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const { instance } = await WebAssembly.instantiate(await r.arrayBuffer(), {});
-    ex = instance.exports; mem = ex.memory;
-    $('build').textContent = 'core: ' + (r.headers.get('content-length') ? Math.round(r.headers.get('content-length') / 1024) + ' KB wasm' : 'wasm loaded');
+    ex = await loadCore('horizon_core.wasm');
+    $('build').textContent = 'core: wasm loaded';
     for (const b of ['run', 'step']) $(b).disabled = false;
     await loadProgram();
   } catch (e) {
@@ -131,31 +133,27 @@ async function loadProgram() {
   if (!ex) return;
   const name = $('prog').value;
   const bin = new Uint8Array(await (await fetch('programs/' + name + '.bin')).arrayBuffer());
-  const ptr = ex.hz_init(MEM);
-  new Uint8Array(mem.buffer, ptr, MEM).set(bin, Number(LOAD));
-  ex.hz_reset(LOAD, BigInt(MEM));
+  m = new Machine(ex, { ram: RAM, jit: $('mode').value === 'jit' });
+  m.load(bin);
   $('out').textContent = '';
-  prev = []; render(); $('mips').textContent = '0.0';
+  prev = []; render(); $('mips').textContent = '0.0'; $('jitStats').textContent = '';
+  $('step').disabled = false;
   $('status').textContent = 'Loaded ' + name + '.bin (' + bin.length + ' bytes) at 0x1000.';
 }
-function drainOutput() {
-  const n = ex.hz_out_len();
-  if (!n) return;
-  const bytes = new Uint8Array(mem.buffer, ex.hz_out_ptr(), n);
-  $('out').textContent += new TextDecoder().decode(bytes.slice());
-  ex.hz_out_clear();
-  $('out').scrollTop = $('out').scrollHeight;
-}
 function render() {
-  const regs = NAMES.map((n, i) => ex.hz_reg(i));
-  regs.push(ex.hz_rip());
-  $('regs').innerHTML = [...NAMES, 'rip'].map((n, i) =>
-    '<div><i>' + n + '</i><span class="' + (prev.length && prev[i] !== regs[i] ? 'chg' : '') + '">' + hex(BigInt.asUintN(64, regs[i])) + '</span></div>').join('');
+  const regs = m.regs();
+  $('regs').innerHTML = [...REG_NAMES, 'rip'].map((n, i) =>
+    '<div><i>' + n + '</i><span class="' + (prev.length && prev[i] !== regs[i] ? 'chg' : '') + '">' + hex(regs[i]) + '</span></div>').join('');
   prev = regs;
   const f = ex.hz_rflags();
   $('flags').innerHTML = FLAGS.map(([n, b]) => '<span class="' + ((f >> BigInt(b)) & 1n ? 'on' : '') + '">' + n + '</span>').join('');
-  $('icount').textContent = Number(ex.hz_icount()).toLocaleString();
-  drainOutput();
+  $('icount').textContent = Number(m.icount()).toLocaleString();
+  m.drain();
+  if ($('out').textContent !== m.output) { $('out').textContent = m.output; $('out').scrollTop = $('out').scrollHeight; }
+  if (m.jit) {
+    const s = m.stats;
+    $('jitStats').textContent = s.blocks + ' blocks translated · ' + s.calls.toLocaleString() + ' block runs · ' + s.compileMs.toFixed(1) + ' ms compiling' + (s.flushes ? ' · ' + s.flushes + ' code rewrites' : '');
+  }
 }
 function finish(st) {
   running = false;
@@ -167,20 +165,18 @@ function finish(st) {
   $('status').textContent = msg + '.';
 }
 $('run').onclick = async () => {
-  if (ex.hz_status() !== 0) await loadProgram();
+  if (m.status() !== 0) await loadProgram();
   $('run').textContent = 'Run';
   running = true; $('run').disabled = true; $('step').disabled = true; $('stop').disabled = false;
   $('status').textContent = 'Running…';
-  let chunk = 200000, t0 = performance.now(), c0 = ex.hz_icount(), lastShow = t0;
+  const t0 = performance.now(), c0 = m.icount();
+  let lastShow = t0;
   const loop = () => {
-    if (!running) { render(); finish(ex.hz_status()); return; }
-    const s = performance.now();
-    const st = ex.hz_run(chunk);
-    const dt = performance.now() - s;
-    chunk = Math.max(10000, Math.min(50000000, Math.round(chunk * (12 / Math.max(dt, 0.5)))));
+    if (!running) { render(); finish(m.status()); return; }
+    const st = m.run(12);
     const now = performance.now();
     if (now - lastShow > 250 || st !== 0) {
-      $('mips').textContent = (Number(ex.hz_icount() - c0) / ((now - t0) / 1000) / 1e6).toFixed(1);
+      $('mips').textContent = (Number(m.icount() - c0) / ((now - t0) / 1000) / 1e6).toFixed(1);
       render(); lastShow = now;
     }
     if (st !== 0) { finish(st); return; }
@@ -190,7 +186,7 @@ $('run').onclick = async () => {
 };
 $('stop').onclick = () => { running = false; };
 $('step').onclick = () => { const st = ex.hz_run(1); render(); if (st !== 0) finish(st); else $('status').textContent = 'Stepped one instruction.'; };
-$('prog').onchange = () => { running = false; $('run').textContent = 'Run'; loadProgram(); };
+$('prog').onchange = $('mode').onchange = () => { running = false; $('run').textContent = 'Run'; loadProgram(); };
 
 /* ---------- capability report (Milestone 0) ---------- */
 const rows = [];
@@ -246,13 +242,13 @@ $('memtest').onclick = async () => {
 };
 $('copy').onclick = async () => {
   const txt = rows.map(r => r.name + ': ' + (r.ok === true ? 'yes ' : r.ok === false ? 'no ' : '') + (r.detail || '')).join('\n') +
-    '\nBenchmark: ' + $('prog').value + ' ' + $('mips').textContent + ' MIPS, ' + $('icount').textContent + ' instructions';
+    '\nBenchmark: ' + $('prog').value + ' (' + $('mode').value + ') ' + $('mips').textContent + ' MIPS, ' + $('icount').textContent + ' instructions';
   try { await navigator.clipboard.writeText(txt); $('copyMsg').textContent = 'Report copied.'; }
   catch (e) { $('copyMsg').textContent = 'Copy was blocked; select the table and copy it by hand.'; }
 };
 
 detect();
-loadCore();
+start();
 }
 </script>
 </body>

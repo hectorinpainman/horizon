@@ -44,14 +44,24 @@ struct ModRm {
     rm: Rm,
 }
 
+/// The first four fields are read and written directly by JIT-generated
+/// code, so their layout is fixed: regs at 0, rip at 128, rflags at 136,
+/// icount at 144.
+#[repr(C)]
 pub struct Cpu {
     pub regs: [u64; 16],
     pub rip: u64,
     pub rflags: u64,
     pub icount: u64,
     pub output: Vec<u8>,
+    /// Set by `step` when the instruction was a jump, call or return.
+    pub branched: bool,
     rex: u8,
 }
+
+pub const OFF_RIP: u32 = 128;
+pub const OFF_RFLAGS: u32 = 136;
+pub const OFF_ICOUNT: u32 = 144;
 
 #[inline]
 fn mask(size: u8) -> u64 {
@@ -81,7 +91,7 @@ impl Default for Cpu {
 
 impl Cpu {
     pub fn new() -> Self {
-        Cpu { regs: [0; 16], rip: 0, rflags: 0x2, icount: 0, output: Vec::new(), rex: 0 }
+        Cpu { regs: [0; 16], rip: 0, rflags: 0x2, icount: 0, output: Vec::new(), branched: false, rex: 0 }
     }
 
     pub fn reset(&mut self, entry: u64, stack: u64) {
@@ -329,9 +339,28 @@ impl Cpu {
         Ok(self.icount - start)
     }
 
+    /// Run until a jump, call or return has executed (or `max` instructions).
+    pub fn run_block(&mut self, mem: &mut Memory, max: u64) -> Result<u64, Exception> {
+        let start = self.icount;
+        for _ in 0..max {
+            let rip = self.rip;
+            if let Err(e) = self.step(mem) {
+                if !matches!(e, Exception::Halt) {
+                    self.rip = rip;
+                }
+                return Err(e);
+            }
+            if self.branched {
+                break;
+            }
+        }
+        Ok(self.icount - start)
+    }
+
     pub fn step(&mut self, mem: &mut Memory) -> R<()> {
         let start = self.rip;
         self.rex = 0;
+        self.branched = false;
         let mut op16 = false;
         let mut op = self.fetch(mem, 1)? as u8;
         // legacy prefixes we accept and mostly ignore
@@ -563,6 +592,7 @@ impl Cpu {
             0x0f => self.two_byte(mem, osz, start)?,
             _ => return Err(ud(op as u32)),
         }
+        self.branched = matches!(op, 0x70..=0x7f | 0xc3 | 0xe8 | 0xe9 | 0xeb | 0xff | 0x0f);
         self.icount += 1;
         Ok(())
     }
