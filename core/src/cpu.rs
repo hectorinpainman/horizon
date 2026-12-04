@@ -7,6 +7,10 @@
 
 use crate::memory::{Fault, Memory};
 
+mod sse;
+mod x87;
+pub use x87::Fpu;
+
 pub const CF: u64 = 1 << 0;
 pub const PF: u64 = 1 << 2;
 pub const ZF: u64 = 1 << 6;
@@ -31,6 +35,8 @@ pub enum Exception {
     GeneralProtection { code: u32 },
     /// An exception could not be delivered even as a double fault.
     TripleFault,
+    /// The HORIZON hypercall instruction (0F 3F), handled by the host.
+    Hypercall,
 }
 
 impl Exception {
@@ -204,6 +210,11 @@ pub struct Cpu {
     /// The last instruction may have made an interrupt deliverable (device
     /// write, or interrupts switched on): the run loop must stop and check.
     pub recheck: bool,
+    /// SSE registers and control/status.
+    pub xmm: [u128; 16],
+    pub mxcsr: u32,
+    /// x87 floating-point unit.
+    pub fpu: Fpu,
     /// Last code page used by fetch: (virtual page | 1, physical page, map_gen, cpl).
     fcache: (u64, u64, u64, u64),
 }
@@ -272,6 +283,9 @@ impl Cpu {
             rex: 0,
             seg: 0,
             recheck: false,
+            xmm: [0; 16],
+            mxcsr: 0x1f80,
+            fpu: Fpu::default(),
             fcache: (0, 0, 0, 0),
         }
     }
@@ -573,13 +587,20 @@ impl Cpu {
         self.recheck = false;
         let mut op16 = false;
         let mut rep = false;
+        let mut pfx = 0u8; // last of 66 / F2 / F3 (selects the SSE variant)
         let mut op = self.fetch(mem, 1)? as u8;
         loop {
             match op {
-                0x66 => op16 = true,
+                0x66 => {
+                    op16 = true;
+                    pfx = 0x66;
+                }
                 0x64 => self.seg = self.fs_base,
                 0x65 => self.seg = self.gs_base,
-                0xf2 | 0xf3 => rep = true,
+                0xf2 | 0xf3 => {
+                    rep = true;
+                    pfx = op;
+                }
                 0x2e | 0x3e | 0x26 | 0x36 | 0xf0 => {}
                 _ => break,
             }
@@ -837,7 +858,42 @@ impl Cpu {
                     self.ss = v;
                 }
             }
-            0xa4 | 0xa5 | 0xaa | 0xab => self.string_op(mem, op, osz, rep)?,
+            0xa4..=0xa7 | 0xaa..=0xaf => self.string_op(mem, op, osz, if rep { pfx } else { 0 })?,
+            0x9e => {
+                // sahf
+                let ah = (self.regs[0] >> 8) & 0xd5;
+                self.rflags = (self.rflags & !0xd5) | ah;
+            }
+            0x9f => {
+                // lahf
+                let f = (self.rflags & 0xd5) | 2;
+                self.regs[0] = (self.regs[0] & !0xff00) | (f << 8);
+            }
+            0xc9 => {
+                // leave
+                self.regs[4] = self.regs[5];
+                self.regs[5] = self.pop(mem)?;
+            }
+            0xc2 => {
+                let n = self.fetch(mem, 2)?;
+                self.rip = self.pop(mem)?;
+                self.regs[4] = self.regs[4].wrapping_add(n);
+                self.branched = true;
+            }
+            0xe2 | 0xe3 => {
+                let d = sx(self.fetch(mem, 1)?, 1);
+                let take = if op == 0xe2 {
+                    self.regs[1] = self.regs[1].wrapping_sub(1);
+                    self.regs[1] != 0
+                } else {
+                    self.regs[1] == 0
+                };
+                if take {
+                    self.rip = self.rip.wrapping_add(d);
+                }
+                self.branched = true;
+            }
+            0xcc => return Err(ud(0xcc)),
             0xf5 => self.rflags ^= CF,
             0xf8 => self.rflags &= !CF,
             0xf9 => self.rflags |= CF,
@@ -868,7 +924,8 @@ impl Cpu {
                     _ => return Err(ud(op as u32)),
                 }
             }
-            0x0f => self.two_byte(mem, osz, start)?,
+            0x0f => self.two_byte(mem, osz, start, pfx)?,
+            0xd8..=0xdf => self.x87(mem, op, start)?,
             _ => return Err(ud(op as u32)),
         }
         self.branched = matches!(op, 0x70..=0x7f | 0xc3 | 0xcf | 0xe8 | 0xe9 | 0xeb | 0xff | 0x0f);
@@ -966,7 +1023,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn two_byte(&mut self, mem: &mut Memory, osz: u8, start: u64) -> R<()> {
+    fn two_byte(&mut self, mem: &mut Memory, osz: u8, start: u64, pfx: u8) -> R<()> {
         let op = self.fetch(mem, 1)? as u8;
         let priv_ok = self.cpl == 0;
         match op {
@@ -974,6 +1031,7 @@ impl Cpu {
                 self.modrm(mem)?; // multi-byte nop
             }
             0x0b => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f0b }),
+            0x3f => return Err(Exception::Hypercall),
             0x00 => {
                 let m = self.modrm(mem)?;
                 if m.reg & 7 != 3 {
@@ -1088,12 +1146,15 @@ impl Cpu {
                 self.write_rm(mem, m.rm, 1, v)?;
             }
             0xa2 => {
-                // cpuid: minimal identification "HorizonVM   "
+                // cpuid: "HorizonVM   "; leaf 1 reports FPU, TSC, CX8, CMOV,
+                // FXSR, SSE, SSE2 and CX16 (the x86-64 baseline)
                 let leaf = self.regs[0] as u32;
-                let (a, b, c, d) = if leaf == 0 {
-                    (1u32, u32::from_le_bytes(*b"Hori"), u32::from_le_bytes(*b"  VM"), u32::from_le_bytes(*b"zon "))
-                } else {
-                    (0, 0, 0, 0)
+                let (a, b, c, d) = match leaf {
+                    0 => (1u32, u32::from_le_bytes(*b"Hori"), u32::from_le_bytes(*b"  VM"), u32::from_le_bytes(*b"zon ")),
+                    1 => (0x0006_0f00, 0x0001_0800, 1 << 13, (1 << 0) | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26)),
+                    0x8000_0000 => (0x8000_0001, 0, 0, 0),
+                    0x8000_0001 => (0, 0, 1, (1 << 29) | (1 << 20) | (1 << 11)), // LM, NX, SYSCALL, LAHF
+                    _ => (0, 0, 0, 0),
                 };
                 self.regs[0] = a as u64;
                 self.regs[3] = b as u64;
@@ -1116,7 +1177,153 @@ impl Cpu {
                 }
                 self.set_reg(m.reg, osz, v);
             }
-            _ => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f00 | op as u32 }),
+            0x18..=0x1e => {
+                self.modrm(mem)?; // prefetch / hint nops / endbr64
+            }
+            0x0d => {
+                self.modrm(mem)?;
+            }
+            0xb0 | 0xb1 => {
+                // cmpxchg
+                let size = if op == 0xb0 { 1 } else { osz };
+                let m = self.modrm(mem)?;
+                let v = self.read_rm(mem, m.rm, size)?;
+                let acc = self.get_reg(0, size);
+                self.alu(7, acc, v, size);
+                if acc == v {
+                    let r = self.get_reg(m.reg, size);
+                    self.write_rm(mem, m.rm, size, r)?;
+                } else {
+                    if let Rm::Mem(..) = m.rm {
+                        self.write_rm(mem, m.rm, size, v)?; // memory is always written back
+                    }
+                    self.set_reg(0, size, v);
+                }
+            }
+            0xc0 | 0xc1 => {
+                // xadd
+                let size = if op == 0xc0 { 1 } else { osz };
+                let m = self.modrm(mem)?;
+                let a = self.read_rm(mem, m.rm, size)?;
+                let b = self.get_reg(m.reg, size);
+                let r = self.alu(0, a, b, size).unwrap();
+                if let Rm::Mem(..) = m.rm {
+                    self.write_rm(mem, m.rm, size, r)?; // may fault: before touching the register
+                    self.set_reg(m.reg, size, a);
+                } else {
+                    self.set_reg(m.reg, size, a);
+                    self.write_rm(mem, m.rm, size, r)?; // destination last, as the CPU does
+                }
+            }
+            0xc7 => {
+                // cmpxchg8b / cmpxchg16b
+                let m = self.modrm(mem)?;
+                if m.reg & 7 != 1 || matches!(m.rm, Rm::Reg(_)) {
+                    return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0fc7 });
+                }
+                let a = self.ea(m.rm);
+                let w = self.rex & 8 != 0;
+                let (lo, hi) = if w {
+                    (self.vread(mem, a, 8, Acc::Read)?, self.vread(mem, a + 8, 8, Acc::Read)?)
+                } else {
+                    let v = self.vread(mem, a, 8, Acc::Read)?;
+                    (v & 0xffff_ffff, v >> 32)
+                };
+                let size = if w { 8 } else { 4 };
+                let (eax, edx) = (self.get_reg(0, size), self.get_reg(2, size));
+                if lo == eax && hi == edx {
+                    let (bl, ch) = (self.get_reg(3, size), self.get_reg(1, size));
+                    if w {
+                        self.vwrite(mem, a, 8, bl)?;
+                        self.vwrite(mem, a + 8, 8, ch)?;
+                    } else {
+                        self.vwrite(mem, a, 8, bl | (ch << 32))?;
+                    }
+                    self.rflags |= ZF;
+                } else {
+                    self.set_reg(0, size, lo);
+                    self.set_reg(2, size, hi);
+                    self.rflags &= !ZF;
+                }
+            }
+            0xa3 | 0xab | 0xb3 | 0xbb | 0xba => {
+                // bt / bts / btr / btc
+                let m = self.modrm(mem)?;
+                let (kind, bit) = if op == 0xba {
+                    let k = m.reg & 7;
+                    if k < 4 {
+                        return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0fba });
+                    }
+                    (k - 4, self.fetch(mem, 1)? & (osz as u64 * 8 - 1))
+                } else {
+                    ([0, 1, 2, 3][((op >> 3) & 3) as usize], self.get_reg(m.reg, osz))
+                };
+                let kind = if op == 0xba { kind } else { match op { 0xa3 => 0, 0xab => 1, 0xb3 => 2, _ => 3 } };
+                let (addr_rm, bitpos) = match m.rm {
+                    Rm::Reg(_) => (m.rm, bit & (osz as u64 * 8 - 1)),
+                    Rm::Mem(..) if op == 0xba => (m.rm, bit),
+                    Rm::Mem(a, rr) => {
+                        // register bit offsets can reach outside the operand
+                        let bits = osz as i64 * 8;
+                        let signed = sx(bit, osz) as i64;
+                        let off = signed.div_euclid(bits) * (osz as i64);
+                        (Rm::Mem(a.wrapping_add(off as u64), rr), signed.rem_euclid(bits) as u64)
+                    }
+                };
+                let v = self.read_rm(mem, addr_rm, osz)?;
+                let cf = (v >> bitpos) & 1 != 0;
+                let nv = match kind {
+                    1 => v | (1 << bitpos),
+                    2 => v & !(1 << bitpos),
+                    3 => v ^ (1 << bitpos),
+                    _ => v,
+                };
+                if kind != 0 {
+                    self.write_rm(mem, addr_rm, osz, nv)?;
+                }
+                self.rflags = (self.rflags & !CF) | cf as u64;
+            }
+            0xbc | 0xbd => {
+                // bsf / bsr (also the rep forms: on CPUs without BMI they act the same)
+                let m = self.modrm(mem)?;
+                let v = self.read_rm(mem, m.rm, osz)?;
+                if v == 0 {
+                    self.rflags |= ZF;
+                } else {
+                    self.rflags &= !ZF;
+                    let r = if op == 0xbc { v.trailing_zeros() as u64 } else { 63 - v.leading_zeros() as u64 };
+                    self.set_reg(m.reg, osz, r);
+                }
+            }
+            0xc8..=0xcf => {
+                let r = (op & 7) | ((self.rex & 1) << 3);
+                let v = self.get_reg(r, osz);
+                let sw = if osz == 8 { v.swap_bytes() } else { (v as u32).swap_bytes() as u64 };
+                self.set_reg(r, osz, sw);
+            }
+            0xa4 | 0xa5 | 0xac | 0xad => {
+                // shld / shrd
+                let m = self.modrm(mem)?;
+                let count = if op & 1 == 0 { self.fetch(mem, 1)? } else { self.regs[1] } & if osz == 8 { 63 } else { 31 };
+                let dst = self.read_rm(mem, m.rm, osz)?;
+                let src = self.get_reg(m.reg, osz);
+                if count != 0 {
+                    let bits = osz as u32 * 8;
+                    let c = count as u32;
+                    let wide = if op < 0xac {
+                        ((dst as u128) << bits | src as u128) << c >> bits
+                    } else {
+                        ((src as u128) << bits | dst as u128) >> c
+                    };
+                    let r = wide as u64 & mask(osz);
+                    let cf = if op < 0xac { (dst >> (bits - c)) & 1 != 0 } else { (dst >> (c - 1)) & 1 != 0 };
+                    self.set_szp(r, osz);
+                    let of = (r ^ dst) & sign_bit(osz) != 0;
+                    self.set_cf_of(cf, of);
+                    self.write_rm(mem, m.rm, osz, r)?;
+                }
+            }
+            _ => return self.sse(mem, op, pfx, start),
         }
         Ok(())
     }
@@ -1449,29 +1656,60 @@ impl Cpu {
         Ok(())
     }
 
-    fn string_op(&mut self, mem: &mut Memory, op: u8, osz: u8, rep: bool) -> R<()> {
+    /// movs / stos / lods / cmps / scas. `rep` is 0, 0xF3 (rep/repe) or 0xF2 (repne).
+    fn string_op(&mut self, mem: &mut Memory, op: u8, osz: u8, rep: u8) -> R<()> {
         let size = if op & 1 == 0 { 1 } else { osz };
         let step = if self.rflags & DF != 0 { (size as u64).wrapping_neg() } else { size as u64 };
+        let kind = op & 0xfe;
         loop {
-            if rep && self.regs[1] == 0 {
+            if rep != 0 && self.regs[1] == 0 {
                 break;
             }
-            if op & 0xfe == 0xa4 {
-                let v = self.vread(mem, self.regs[6].wrapping_add(self.seg), size, Acc::Read)?;
-                self.vwrite(mem, self.regs[7], size, v)?;
-                self.regs[6] = self.regs[6].wrapping_add(step);
-            } else {
-                let v = self.regs[0] & mask(size);
-                self.vwrite(mem, self.regs[7], size, v)?;
+            match kind {
+                0xa4 => {
+                    let v = self.vread(mem, self.regs[6].wrapping_add(self.seg), size, Acc::Read)?;
+                    self.vwrite(mem, self.regs[7], size, v)?;
+                    self.regs[6] = self.regs[6].wrapping_add(step);
+                    self.regs[7] = self.regs[7].wrapping_add(step);
+                }
+                0xaa => {
+                    let v = self.regs[0] & mask(size);
+                    self.vwrite(mem, self.regs[7], size, v)?;
+                    self.regs[7] = self.regs[7].wrapping_add(step);
+                }
+                0xac => {
+                    let v = self.vread(mem, self.regs[6].wrapping_add(self.seg), size, Acc::Read)?;
+                    self.set_reg(0, size, v);
+                    self.regs[6] = self.regs[6].wrapping_add(step);
+                }
+                0xa6 => {
+                    let a = self.vread(mem, self.regs[6].wrapping_add(self.seg), size, Acc::Read)?;
+                    let b = self.vread(mem, self.regs[7], size, Acc::Read)?;
+                    self.alu(7, a, b, size);
+                    self.regs[6] = self.regs[6].wrapping_add(step);
+                    self.regs[7] = self.regs[7].wrapping_add(step);
+                }
+                _ => {
+                    let b = self.vread(mem, self.regs[7], size, Acc::Read)?;
+                    let a = self.get_reg(0, size);
+                    self.alu(7, a, b, size);
+                    self.regs[7] = self.regs[7].wrapping_add(step);
+                }
             }
-            self.regs[7] = self.regs[7].wrapping_add(step);
-            if !rep {
+            if rep == 0 {
                 break;
             }
             self.regs[1] -= 1;
+            if matches!(kind, 0xa6 | 0xae) {
+                let zf = self.rflags & ZF != 0;
+                if (rep == 0xf3 && !zf) || (rep == 0xf2 && zf) {
+                    break;
+                }
+            }
         }
         Ok(())
     }
+
 }
 
 #[derive(Clone, Copy)]

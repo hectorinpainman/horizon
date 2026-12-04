@@ -1,0 +1,25 @@
+read: line 0: 0
+read: line 1: 1
+read: line 2: 4
+read: line 3: 9
+read: line 4: 16
+size=51 lines=5
+missing file: not found
+strtod=325 rest=xyz
+strtol=1234 hex=31 neg=-9000000000
+atoi=42 atof=2.500
+[   42][42   ][00042][+42][ 42]
+[ff][FF][0xff][10][010]
+[     3.142][1.23e+04  ][0.0001][1e+20][100]
+[abc][     right][left      ][tru][Z][%]
+[-1234567890123][18446744073709551615][-5][44]
+[0.000000e+00][-1.500000E-10][1E-05][2][0.3333333333]
+[     7][7     ][3.14]
+Hello, world len=12 less=1 chr=world str=lo, world
+tok a
+tok b
+tok c
+0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+bsearch 13 -> index 13
+big ok: xx, 4194304
+[exit 0]

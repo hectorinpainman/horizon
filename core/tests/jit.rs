@@ -42,7 +42,7 @@ impl Jit {
         let mut cpu = Cpu::new();
         // SAFETY: as above; the TLB region is 8-byte aligned and unused otherwise.
         cpu.tlb = unsafe { TlbRef::from_raw(base.add(TLB as usize) as *mut Tlb) };
-        let m = Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new() };
+        let m = Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(), win: None };
         let lay = Layout { cpu: CPU, ram: RAM, pages: PAGES, tlb: TLB };
         Jit { engine, store, wmem, m, lay, cache: HashMap::new(), hits: HashMap::new(), gen: 0, threshold: 2, blocks: 0, calls: 0 }
     }
@@ -383,4 +383,21 @@ fn test_os_matches_interpreter() {
     assert_eq!(a.mem.slice(0, 16 << 20).unwrap(), j.m.mem.slice(0, 16 << 20).unwrap(), "test OS: memory");
     assert!(j.blocks > 20, "blocks {}", j.blocks);
     eprintln!("test OS: {} blocks translated, {} block runs, {} instructions", j.blocks, j.calls, j.m.cpu.icount);
+}
+
+#[test]
+fn windows_programs_match_interpreter() {
+    for (name, exe) in [("basics", &include_bytes!("../../win/tests/basics.exe")[..]), ("nbody", &include_bytes!("../../win/tests/nbody.exe")[..])] {
+        let mut a = Machine::new(16 << 20);
+        a.start_windows(exe, "program.exe").unwrap();
+        a.run(5_000_000_000);
+        assert_eq!(a.status(), HALTED, "{name}");
+        let mut j = Jit::new(16 << 20);
+        j.m.start_windows(exe, "program.exe").unwrap();
+        j.run(1_000_000, u64::MAX);
+        same(&a, &j.m, name);
+        assert_eq!(a.cpu.xmm, j.m.cpu.xmm, "{name}: xmm");
+        assert_eq!(a.win.as_ref().unwrap().exit_code, j.m.win.as_ref().unwrap().exit_code);
+        eprintln!("{name}: {} instructions, {} blocks translated", a.cpu.icount, j.blocks);
+    }
 }

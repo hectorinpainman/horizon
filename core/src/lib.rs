@@ -5,6 +5,7 @@
 //! * `devices`: timer, disk, framebuffer, keyboard, clock, power
 //! * `gpu`: HorizonGPU command processing and software renderer
 //! * `net`: virtual network card and router
+//! * `win`, `winfmt`: Windows compatibility (PE loader, hypercalls)
 //! * `memory`: guest physical RAM
 //!
 //! The `extern "C"` functions at the bottom are the WebAssembly interface
@@ -16,6 +17,8 @@ pub mod gpu;
 pub mod jit;
 pub mod memory;
 pub mod net;
+pub mod win;
+pub mod winfmt;
 
 use cpu::{Cpu, Exception, IF};
 use devices::{Devices, IRQ_KEYBOARD, IRQ_TIMER};
@@ -28,6 +31,8 @@ pub struct Machine {
     pub last: Option<Exception>,
     /// Instruction counts at which interrupts were delivered (debug aid).
     pub irq_log: Vec<(u64, u8)>,
+    /// A Windows program, when running in Windows mode.
+    pub win: Option<Box<win::WinProcess>>,
 }
 
 /// Status codes returned to JavaScript.
@@ -46,7 +51,7 @@ pub const KERNEL_BASE: u64 = 0x10_0000;
 
 impl Machine {
     pub fn new(mem_size: usize) -> Self {
-        Machine { cpu: Cpu::new(), mem: Memory::new(mem_size), dev: Devices::default(), last: None, irq_log: Vec::new() }
+        Machine { cpu: Cpu::new(), mem: Memory::new(mem_size), dev: Devices::default(), last: None, irq_log: Vec::new(), win: None }
     }
 
     /// Firmware: load the file "kernel" from the disk to 1 MB and start it in
@@ -164,8 +169,33 @@ impl Machine {
         }
     }
 
+    /// Load a Windows x64 program and point the CPU at it (Windows mode:
+    /// no guest kernel; the HORIZON runtime provides the Windows API).
+    pub fn start_windows(&mut self, exe: &[u8], cmdline: &str) -> Result<(), String> {
+        self.dev = Devices::default();
+        self.last = None;
+        let p = win::WinProcess::start(&mut self.cpu, &mut self.mem, exe, cmdline)?;
+        self.win = Some(Box::new(p));
+        Ok(())
+    }
+
     /// Hand an exception to the guest, or stop if it cannot take it.
     pub fn exception(&mut self, e: Exception) {
+        if e == Exception::Hypercall {
+            if let Some(w) = self.win.as_mut() {
+                self.cpu.rip += 2;
+                self.cpu.icount += 1;
+                let mut out = std::mem::take(&mut self.cpu.output);
+                let go_on = w.hypercall(&mut self.cpu, &mut self.mem, &mut out);
+                self.cpu.output = out;
+                if !go_on {
+                    self.last = Some(Exception::Halt);
+                }
+                return;
+            }
+            self.last = Some(Exception::InvalidOpcode { rip: self.cpu.rip, opcode: 0x0f3f });
+            return;
+        }
         let Some((v, code)) = e.vector() else {
             self.last = Some(e);
             return;
@@ -224,6 +254,7 @@ impl Machine {
             Some(Exception::DivideError { .. }) => DIVIDE_ERROR,
             Some(Exception::GeneralProtection { .. }) => GENERAL_PROTECTION,
             Some(Exception::TripleFault) => TRIPLE_FAULT,
+            Some(Exception::Hypercall) => INVALID_OPCODE,
         }
     }
 
@@ -552,4 +583,75 @@ pub extern "C" fn hz_net_note() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn hz_net_note_len() -> u32 {
     unsafe { (*NOTE.0.get()).len() as u32 }
+}
+
+// ---- Milestone 5: Windows programs ----
+
+/// Start the Windows program in the upload buffer (see `hz_disk_alloc`).
+/// The command line is the program's name. Returns 0 on success; on failure
+/// `hz_win_info` explains.
+#[no_mangle]
+pub extern "C" fn hz_win_start() -> u32 {
+    let exe = std::mem::take(unsafe { &mut *DISK_BUF.0.get() });
+    let mm = m();
+    match mm.start_windows(&exe, "program.exe") {
+        Ok(()) => 0,
+        Err(e) => {
+            unsafe { *NOTE.0.get() = e.into_bytes() };
+            1
+        }
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// JSON describing the Windows program: level needed, unsupported imports,
+/// exit code, and why it stopped. Read it with `hz_net_note`/`hz_net_note_len`
+/// style: returns a pointer, length via `hz_win_info_len`.
+#[no_mangle]
+pub extern "C" fn hz_win_info() -> *const u8 {
+    let mm = m();
+    let s = match &mm.win {
+        None => {
+            let err = unsafe { String::from_utf8_lossy(&*NOTE.0.get()).into_owned() };
+            format!("{{\"loaded\":false,\"error\":{}}}", json_str(&err))
+        }
+        Some(w) => {
+            let missing: Vec<String> = w.missing().iter().map(|s| json_str(s)).collect();
+            let crash = match (&w.error, mm.last) {
+                (Some(e), _) => Some(e.clone()),
+                (None, Some(cpu::Exception::Halt)) | (None, None) => None,
+                (None, Some(e)) => Some(format!("the program crashed: {e:?} at rip {:#x}", mm.cpu.rip)),
+            };
+            format!(
+                "{{\"loaded\":true,\"level\":{},\"imports\":{},\"missing\":[{}],\"exit_code\":{},\"error\":{}}}",
+                w.needed_level(),
+                w.imports.len(),
+                missing.join(","),
+                w.exit_code.map_or("null".into(), |c| (c as i32).to_string()),
+                crash.map_or("null".into(), |e| json_str(&e))
+            )
+        }
+    };
+    unsafe { *WININFO.0.get() = s.into_bytes() };
+    unsafe { (*WININFO.0.get()).as_ptr() }
+}
+
+static WININFO: Buf = Buf(std::cell::UnsafeCell::new(Vec::new()));
+
+#[no_mangle]
+pub extern "C" fn hz_win_info_len() -> u32 {
+    unsafe { (*WININFO.0.get()).len() as u32 }
 }

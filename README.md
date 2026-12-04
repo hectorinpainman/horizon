@@ -15,7 +15,7 @@ swappable backends. It must run the same way on desktop browsers and on an iPad.
 | 2 | WebAssembly block translator (JIT), ≥3× the interpreter | Done (30× on the hot loop) |
 | 3 | Virtual computer: paging, interrupts, devices, storage | Done: boots a test OS from disk |
 | 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Done: textured 3D cube, TCP/UDP loopback |
-| 5 | PE32+ loader and selected Win32 APIs | Next |
+| 5 | PE32+ loader and selected Win32 APIs | Level 1 done: real Windows console .exe files run |
 
 ## The HORIZON machine (Milestone 3)
 
@@ -62,9 +62,40 @@ The test OS gains `cube` (spinning textured cube; 16.16 fixed-point maths in
 x86 code) and `net` (builds raw frames, computes checksums, pings, UDP echo,
 and confirms that UDP to 8.8.8.8 is refused).
 
-## Windows compatibility levels (plan for Milestone 5)
+## Windows programs (Milestone 5, level 1)
 
-Programs will be tagged with the level of Windows API coverage they need,
+HORIZON runs real 64-bit Windows `.exe` files (PE32+), the way Wine does:
+it loads the program into its own address space and provides the Windows
+API itself, without running Windows.
+
+- **Loader** (`core/src/win.rs`): maps sections, applies relocations,
+  resolves imports, sets up TLS, the TEB/PEB, stack and command line, and
+  starts the program in ring 3 with paging on.
+- **HORIZON Windows runtime** (`win/runtime/hzrt.c`): a real Windows DLL,
+  built with zig, that runs inside the machine and provides the KERNEL32
+  and C runtime (UCRT / msvcrt) functions console programs use: console
+  and file I/O, heap and virtual memory, printf/scanf-free formatting,
+  strings, qsort, maths, time, TLS, startup and exit. It talks to the host
+  through hypercalls (the reserved instruction `0F 3F`).
+- **Unsupported APIs** get a stub: the program stops with the function's
+  name and the level it needs, e.g. `USER32.dll!MessageBoxA (level 2)`.
+- **CPU:** SSE/SSE2 (scalar and packed float, integer SIMD, conversions,
+  shuffles) and an x87 unit (double precision internally), plus the
+  remaining baseline integer instructions. `core/tests/native.rs` runs
+  every SSE/SSE2 form and many integer instructions on the real CPU and on
+  HORIZON with random inputs (NaNs, infinities, denormals, signed zeros)
+  and requires bit-identical registers, flags and memory.
+
+Test programs in `win/tests/` are C sources compiled for Windows with zig;
+their expected output comes from compiling the same source natively for
+Linux and running it. They cover KERNEL32 I/O, the C runtime, files and
+formatting, floating point (n-body), and a level-2 call that must be
+reported. CI runs them with and without the JIT and requires identical
+results. In the page you can pick one, or load your own `.exe`.
+
+## Windows compatibility levels
+
+Programs are tagged with the level of Windows API coverage they need,
 so each game only pays for the emulation it uses:
 
 | Level | Covers |
@@ -85,6 +116,8 @@ core/       Rust engine (cpu.rs, memory.rs), WASM exports in lib.rs
   tests/    instruction tests and end-to-end program tests
 programs/   x86-64 test programs (NASM); output goes to debug port 0xE9
 os/         test kernel and ring-3 programs; build.sh makes os/disk.img
+win/        Windows runtime DLL (runtime/hzrt.c) and test programs (tests/);
+            build.sh needs zig (pip install ziglang)
 tools/      mkdisk.py (disk images), gen_sintab.py, browser_test.py (GPU check)
 web/        browser front end: machine viewer + capability report
   horizon.js  runtime shared by the page and the Node test (JIT dispatch)
@@ -95,7 +128,7 @@ web/        browser front end: machine viewer + capability report
 
 ```sh
 cd programs && for p in fib primes bench smc; do nasm -f bin $p.asm -o $p.bin; done
-cd .. && os/build.sh
+cd .. && os/build.sh && win/build.sh
 cd core && cargo test --release
 cargo build --release --target wasm32-unknown-unknown
 ```

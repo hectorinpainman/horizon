@@ -87,4 +87,35 @@ console.table([{
   result: osProblems.length ? 'FAIL: ' + osProblems.join('; ') : 'ok',
 }]);
 if (osProblems.length) failed = true;
+
+// ---- Milestone 5: Windows programs (level 1), with and without the JIT
+const winRows = [];
+for (const name of ['hello', 'basics', 'files', 'nbody', 'level2']) {
+  const exe = new Uint8Array(await readFile(`${dir}/win/${name}.exe`));
+  let expected = null;
+  try { expected = (await readFile(`${dir}/win/${name}.expected`, 'utf8')); } catch {}
+  const runs = [];
+  for (const jit of [false, true]) {
+    const m = new Machine(ex, { ram: 64 << 20, jit });
+    m.startWindows(exe);
+    const t = performance.now();
+    let st = 0;
+    while (st === 0) st = m.run(1000);
+    const info = m.winInfo();
+    runs.push({ ms: performance.now() - t, out: m.output + `[exit ${info.exit_code}]\n`, info, icount: m.icount() });
+  }
+  const [a, b] = runs;
+  const problems = [];
+  if (a.out !== b.out || a.icount !== b.icount) problems.push('JIT and interpreter differ');
+  if (expected !== null && a.out !== expected) problems.push('output differs from native: ' + JSON.stringify(a.out.slice(0, 200)));
+  if (name === 'level2' && !(a.info.error || '').includes('USER32.dll!MessageBoxA')) problems.push('level-2 API not reported');
+  if (name !== 'level2' && a.info.error) problems.push(a.info.error);
+  winRows.push({
+    program: name + '.exe', level: a.info.level, instructions: Number(a.icount).toLocaleString('en'),
+    'interp ms': a.ms.toFixed(0), 'JIT ms': b.ms.toFixed(0), exit: a.info.exit_code,
+    result: problems.length ? 'FAIL: ' + problems.join('; ') : 'ok',
+  });
+  if (problems.length) failed = true;
+}
+console.table(winRows);
 process.exit(failed ? 1 : 0);

@@ -29,6 +29,10 @@ jobs:
         run: for p in fib primes bench smc; do nasm -f bin $p.asm -o $p.bin; done
       - name: Build test OS and disk image
         run: os/build.sh
+      - name: Build the Windows runtime and test programs (zig)
+        run: |
+          pip install -q ziglang==0.17.1
+          win/build.sh
       - name: Test core
         working-directory: core
         run: cargo test --release
@@ -42,6 +46,7 @@ jobs:
           cp core/target/wasm32-unknown-unknown/release/horizon_core.wasm dist/
           cp programs/*.bin dist/programs/
           mkdir -p dist/os && cp os/disk.img dist/os/
+          mkdir -p dist/win && cp win/tests/*.exe win/tests/*.expected dist/win/
           ls -lR dist
       - name: JIT correctness and speed (Node / V8)
         run: node web/test.mjs dist

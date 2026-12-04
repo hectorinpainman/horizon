@@ -41,6 +41,24 @@ export class Machine {
     this.gen = this.ex.hz_code_gen();
   }
 
+  /** Start a Windows x64 program (an .exe file's bytes). Throws with the
+   *  loader's explanation if it cannot be loaded. */
+  startWindows(exe) {
+    const ptr = this.ex.hz_disk_alloc(exe.length);
+    new Uint8Array(this.ex.memory.buffer, ptr, exe.length).set(exe);
+    const failed = this.ex.hz_win_start() !== 0;
+    this.cache.clear(); this.hits.clear();
+    this.gen = this.ex.hz_code_gen();
+    if (failed) throw new Error(this.winInfo().error || 'could not load the program');
+  }
+
+  /** { loaded, level, imports, missing: [...], exit_code, error } */
+  winInfo() {
+    const ptr = this.ex.hz_win_info(); // may grow memory: view after
+    const n = this.ex.hz_win_info_len();
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(this.ex.memory.buffer, ptr, n).slice()));
+  }
+
   key(code) { this.ex.hz_key(code); }
 
   /** The framebuffer as { w, h, pixels: Uint8Array (BGRA) }, or null. */
