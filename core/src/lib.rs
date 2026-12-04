@@ -34,9 +34,9 @@ pub struct Machine {
     /// A Windows program, when running in Windows mode.
     pub win: Option<Box<win::WinProcess>>,
     /// JIT dispatch: translated blocks by start address (id is the host's).
-    pub blocks: std::collections::HashMap<u64, u32>,
-    hits: std::collections::HashMap<u64, u32>,
-    rejected: std::collections::HashSet<u64>,
+    pub blocks: AddrMap<u32>,
+    hits: AddrMap<u32>,
+    rejected: AddrSet,
     block_gen: u64,
     /// Block to run after `dispatch` returns `RUN_BLOCK`.
     pub block_id: u32,
@@ -45,6 +45,27 @@ pub struct Machine {
     pub hot: u32,
     pub min_block: usize,
 }
+
+/// A fast hasher for u64 keys (guest addresses). The standard hasher is
+/// built to resist hostile inputs and is several times slower; the dispatch
+/// loop does a lookup for every basic block.
+#[derive(Default, Clone, Copy)]
+pub struct AddrHash(u64);
+impl std::hash::Hasher for AddrHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ *b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (n ^ (n >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+pub type AddrMap<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<AddrHash>>;
+pub type AddrSet = std::collections::HashSet<u64, std::hash::BuildHasherDefault<AddrHash>>;
 
 /// `dispatch` results beyond the status codes.
 pub const RUN_BLOCK: u32 = 100;
@@ -131,6 +152,19 @@ impl Machine {
     /// Advance devices and deliver pending interrupts. Returns false if the
     /// CPU is idle and only input can wake it.
     pub fn service(&mut self) -> bool {
+        // fast path: nothing due (checked for every block, so keep it cheap)
+        let d = &self.dev;
+        if !self.cpu.idle
+            && !d.power_off
+            && !d.timer_pending
+            && !d.key_pending
+            && d.gpu_doorbell.is_none()
+            && d.net_tx.is_none()
+            && d.net_rx.is_none()
+            && (d.timer_period == 0 || self.cpu.icount < d.timer_next)
+        {
+            return true;
+        }
         self.device_ops();
         loop {
             if self.dev.power_off {
@@ -299,9 +333,10 @@ impl Machine {
                     }
                 }
             }
-            let st = self.run_with((target - self.cpu.icount).min(10_000), true);
-            if st != RUNNING {
-                return st;
+            // interpret up to the next branch (or event)
+            let n = if self.cpu.inhibit { 1 } else { (target - self.cpu.icount).min(self.until_event()).min(10_000) };
+            if let Err(e) = self.cpu.run_block(&mut self.mem, &mut self.dev, n) {
+                self.exception(e);
             }
         }
     }
