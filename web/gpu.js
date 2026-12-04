@@ -62,7 +62,8 @@ export class SoftwareRenderer {
   /** Renders the core's current state (the snapshot argument is not needed). */
   render() {
     const w = this.canvas.width, h = this.canvas.height;
-    this.px = new Uint8ClampedArray(this.ex.memory.buffer, this.ex.hz_gpu_render(w, h), w * h * 4).slice();
+    const ptr = this.ex.hz_gpu_render(w, h); // may grow memory: take the view after
+    this.px = new Uint8ClampedArray(this.ex.memory.buffer, ptr, w * h * 4).slice();
     this.canvas.getContext('2d').putImageData(new ImageData(this.px, w, h), 0, 0);
   }
   pixels() { this.render(); return new Uint8Array(this.px.buffer); }
