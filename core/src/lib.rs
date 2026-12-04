@@ -33,7 +33,24 @@ pub struct Machine {
     pub irq_log: Vec<(u64, u8)>,
     /// A Windows program, when running in Windows mode.
     pub win: Option<Box<win::WinProcess>>,
+    /// JIT dispatch: translated blocks by start address (id is the host's).
+    pub blocks: std::collections::HashMap<u64, u32>,
+    hits: std::collections::HashMap<u64, u32>,
+    rejected: std::collections::HashSet<u64>,
+    block_gen: u64,
+    /// Block to run after `dispatch` returns `RUN_BLOCK`.
+    pub block_id: u32,
+    /// Visits before a block is translated, and the shortest non-looping
+    /// block worth translating (tests lower both).
+    pub hot: u32,
+    pub min_block: usize,
 }
+
+/// `dispatch` results beyond the status codes.
+pub const RUN_BLOCK: u32 = 100;
+pub const TRANSLATE: u32 = 101;
+/// Times a block start must be reached before it is translated.
+pub const HOT: u32 = 2;
 
 /// Status codes returned to JavaScript.
 pub const RUNNING: u32 = 0;
@@ -51,7 +68,13 @@ pub const KERNEL_BASE: u64 = 0x10_0000;
 
 impl Machine {
     pub fn new(mem_size: usize) -> Self {
-        Machine { cpu: Cpu::new(), mem: Memory::new(mem_size), dev: Devices::default(), last: None, irq_log: Vec::new(), win: None }
+        Self::from_parts(Cpu::new(), Memory::new(mem_size))
+    }
+
+    /// A machine using an existing CPU and memory (tests place them inside
+    /// a WebAssembly memory so generated code can reach them).
+    pub fn from_parts(cpu: Cpu, mem: Memory) -> Self {
+        Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(), win: None, blocks: Default::default(), hits: Default::default(), rejected: Default::default(), block_gen: u64::MAX, block_id: 0, hot: HOT, min_block: jit::MIN_BLOCK }
     }
 
     /// Firmware: load the file "kernel" from the disk to 1 MB and start it in
@@ -234,6 +257,63 @@ impl Machine {
         self.status()
     }
 
+    /// JIT dispatch loop, run inside the core so the host is only called
+    /// when there is something for it to do. Interprets up to `max`
+    /// instructions and returns:
+    /// * `RUN_BLOCK`: the CPU is at the start of translated block `block_id`;
+    /// * `TRANSLATE`: the block at `rip` is hot: translate it, then call
+    ///   `block_set` (or `block_reject` if it cannot be translated);
+    /// * otherwise the status (`RUNNING` when `max` was used up).
+    pub fn dispatch(&mut self, max: u64) -> u32 {
+        let target = self.cpu.icount.saturating_add(max);
+        loop {
+            if self.code_gen() != self.block_gen {
+                self.block_gen = self.code_gen();
+                self.blocks.clear();
+                self.hits.clear();
+                self.rejected.clear();
+            }
+            if self.last.is_some() {
+                return self.status();
+            }
+            if !self.service() {
+                return WAITING;
+            }
+            if self.last.is_some() || self.cpu.idle {
+                continue;
+            }
+            if self.cpu.icount >= target {
+                return RUNNING;
+            }
+            if !self.cpu.inhibit && self.code_gen() == self.block_gen {
+                let rip = self.cpu.rip;
+                if let Some(&id) = self.blocks.get(&rip) {
+                    self.block_id = id;
+                    return RUN_BLOCK;
+                }
+                if !self.rejected.contains(&rip) {
+                    let h = self.hits.entry(rip).or_insert(0);
+                    *h += 1;
+                    if *h == self.hot {
+                        return TRANSLATE;
+                    }
+                }
+            }
+            let st = self.run_with((target - self.cpu.icount).min(10_000), true);
+            if st != RUNNING {
+                return st;
+            }
+        }
+    }
+
+    pub fn block_set(&mut self, rip: u64, id: u32) {
+        self.blocks.insert(rip, id);
+    }
+
+    pub fn block_reject(&mut self, rip: u64) {
+        self.rejected.insert(rip);
+    }
+
     /// Run up to `max` instructions and report the status.
     pub fn run(&mut self, max: u64) -> u32 {
         self.run_with(max, false)
@@ -273,7 +353,7 @@ impl Machine {
     /// code page through the MMU. None if the page is not executable now.
     pub fn translate_block(&mut self, rip: u64, lay: jit::Layout) -> Option<Vec<u8>> {
         let pa = self.cpu.translate(&mut self.mem, rip, cpu::Acc::Exec).ok()?;
-        jit::translate(&mut self.mem, rip, pa, lay)
+        jit::translate(&mut self.mem, rip, pa, lay, self.min_block)
     }
 
     /// Instruction budget for one call into translated code.
@@ -356,6 +436,27 @@ pub extern "C" fn hz_reset(entry: u64, stack: u64) {
 #[no_mangle]
 pub extern "C" fn hz_run(max: u32) -> u32 {
     m().run(max as u64)
+}
+
+/// JIT dispatch (see `Machine::dispatch`).
+#[no_mangle]
+pub extern "C" fn hz_dispatch(max: u32) -> u32 {
+    m().dispatch(max as u64)
+}
+
+#[no_mangle]
+pub extern "C" fn hz_block_id() -> u32 {
+    m().block_id
+}
+
+#[no_mangle]
+pub extern "C" fn hz_block_set(rip: u64, id: u32) {
+    m().block_set(rip, id)
+}
+
+#[no_mangle]
+pub extern "C" fn hz_block_reject(rip: u64) {
+    m().block_reject(rip)
 }
 
 /// Deliver due interrupts and advance idle time; returns the status.

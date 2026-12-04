@@ -4,7 +4,6 @@
 //! build lays it out in the core's memory.
 
 use horizon_core::cpu::{Cpu, Tlb, TlbRef};
-use horizon_core::devices::Devices;
 use horizon_core::jit::Layout;
 use horizon_core::memory::Memory;
 use horizon_core::{Machine, HALTED, RUNNING};
@@ -42,7 +41,7 @@ impl Jit {
         let mut cpu = Cpu::new();
         // SAFETY: as above; the TLB region is 8-byte aligned and unused otherwise.
         cpu.tlb = unsafe { TlbRef::from_raw(base.add(TLB as usize) as *mut Tlb) };
-        let m = Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(), win: None };
+        let m = Machine::from_parts(cpu, mem);
         let lay = Layout { cpu: CPU, ram: RAM, pages: PAGES, tlb: TLB };
         Jit { engine, store, wmem, m, lay, cache: HashMap::new(), hits: HashMap::new(), gen: 0, threshold: 2, blocks: 0, calls: 0 }
     }
@@ -82,47 +81,26 @@ impl Jit {
         Some(inst.get_typed_func::<i32, i32>(&self.store, "b").unwrap())
     }
 
-    /// Same dispatch loop as web/horizon.js.
+    /// Same dispatch loop as web/horizon.js (dispatch runs in the core).
     fn run(&mut self, budget: i32, limit: u64) -> u32 {
+        let mut fns: Vec<TypedFunc<i32, i32>> = Vec::new();
+        let mut gen = u64::MAX;
         while self.m.cpu.icount < limit {
-            if self.m.last.is_some() || !self.m.service() || self.m.last.is_some() {
-                break;
+            if self.m.code_gen() != gen {
+                gen = self.m.code_gen();
+                fns.clear();
             }
-            if self.m.cpu.idle {
-                continue;
-            }
-            if self.m.cpu.inhibit {
-                self.m.run(1);
-                continue;
-            }
-            if self.m.code_gen() != self.gen {
-                self.gen = self.m.code_gen();
-                self.cache.clear();
-                self.hits.clear();
-            }
-            let rip = self.m.cpu.rip;
-            let f = match self.cache.get(&rip) {
-                Some(f) => *f,
-                None => {
-                    let h = self.hits.entry(rip).or_insert(0);
-                    *h += 1;
-                    if *h >= self.threshold {
-                        let f = self.compile(rip);
-                        self.cache.insert(rip, f);
-                        f
-                    } else {
-                        None
-                    }
-                }
-            };
-            match f {
-                Some(f) => {
-                    self.sync_out();
+            let st = self.m.dispatch(1_000_000);
+            let _ = (&self.cache, &self.hits, &self.threshold, self.gen);
+            match st {
+                horizon_core::RUN_BLOCK => {
+                    let f = fns[self.m.block_id as usize];
                     let b = (self.m.budget() as i64).min(budget as i64) as i32;
-                    let st = f.call(&mut self.store, b).unwrap();
+                    self.sync_out();
+                    let r = f.call(&mut self.store, b).unwrap();
                     self.sync_in();
                     self.calls += 1;
-                    match st {
+                    match r {
                         1 => {
                             self.m.run(1);
                         }
@@ -132,9 +110,21 @@ impl Jit {
                         _ => {}
                     }
                 }
-                None => {
-                    self.m.run_block(10_000);
+                horizon_core::TRANSLATE => {
+                    let rip = self.m.cpu.rip;
+                    if self.m.code_gen() != gen {
+                        continue;
+                    }
+                    match self.compile(rip) {
+                        Some(f) => {
+                            fns.push(f);
+                            self.m.block_set(rip, fns.len() as u32 - 1);
+                        }
+                        None => self.m.block_reject(rip),
+                    }
                 }
+                RUNNING => {}
+                st => return st,
             }
         }
         self.m.status()
@@ -329,7 +319,8 @@ fn random_blocks_match_interpreter() {
         while j.m.cpu.rip < body_at && j.m.last.is_none() {
             j.m.run(1);
         }
-        j.threshold = 1;
+        j.m.hot = 1;
+        j.m.min_block = 1;
         j.run(3, u64::MAX);
         translated += j.blocks;
         same(&a, &j.m, &format!("random case {case}: {:02x?}", &code[body_at as usize..]));
@@ -349,7 +340,8 @@ fn faults_hand_back_to_interpreter() {
     let mut j = Jit::new(1 << 16);
     j.m.mem.load(0, &code).unwrap();
     j.m.cpu.reset(0, 1 << 16);
-    j.hits.insert(0, 5);
+    j.m.hot = 1;
+    j.m.min_block = 1;
     assert_ne!(j.run(100, u64::MAX), RUNNING);
     same(&a, &j.m, "fault");
 }

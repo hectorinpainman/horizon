@@ -624,7 +624,7 @@ fn touches_memory(i: &Ins) -> bool {
 /// Translate the block at virtual address `rip`, whose code page is at
 /// physical address `code_pa` (the page containing rip). Returns a complete
 /// WebAssembly module, or None if the first instruction is not supported.
-pub fn translate(mem: &mut Memory, rip: u64, code_pa: u64, lay: Layout) -> Option<Vec<u8>> {
+pub fn translate(mem: &mut Memory, rip: u64, code_pa: u64, lay: Layout, min_block: usize) -> Option<Vec<u8>> {
     let page_va = rip & !0xfff;
     let page_pa = code_pa & !0xfff;
     // ---- decode
@@ -647,7 +647,7 @@ pub fn translate(mem: &mut Memory, rip: u64, code_pa: u64, lay: Layout) -> Optio
     let looping = matches!(list.last().unwrap().1, Ins::Jcc { target, .. } | Ins::Jmp { target } if target == rip);
     // A short block that is not a loop costs more to enter (a call from
     // JavaScript) than it saves; leave it to the interpreter.
-    if !looping && list.len() < MIN_BLOCK {
+    if !looping && list.len() < min_block {
         return None;
     }
 

@@ -13,11 +13,10 @@ export async function loadCore(source) {
 }
 
 export class Machine {
-  constructor(ex, { ram = 4 << 20, jit = true, threshold = 2, loopBudget = 1_000_000 } = {}) {
+  constructor(ex, { ram = 4 << 20, jit = true, loopBudget = 1_000_000 } = {}) {
     this.ex = ex;
     this.ram = ram;
     this.jit = jit;
-    this.threshold = threshold;
     this.loopBudget = loopBudget;
     this.clock = false;
     this.reset();
@@ -25,8 +24,7 @@ export class Machine {
 
   reset() {
     this.ptr = this.ex.hz_init(this.ram);
-    this.cache = new Map();
-    this.hits = new Map();
+    this.fns = [];
     this.gen = this.ex.hz_code_gen();
     this.stats = { blocks: 0, calls: 0, compileMs: 0, flushes: 0, rejected: 0 };
     this.output = '';
@@ -37,7 +35,7 @@ export class Machine {
     const ptr = this.ex.hz_disk_alloc(disk.length);
     new Uint8Array(this.ex.memory.buffer, ptr, disk.length).set(disk);
     if (this.ex.hz_boot() !== 0) throw new Error('not a bootable HORIZON disk');
-    this.cache.clear(); this.hits.clear();
+    this.fns = [];
     this.gen = this.ex.hz_code_gen();
   }
 
@@ -47,7 +45,7 @@ export class Machine {
     const ptr = this.ex.hz_disk_alloc(exe.length);
     new Uint8Array(this.ex.memory.buffer, ptr, exe.length).set(exe);
     const failed = this.ex.hz_win_start() !== 0;
-    this.cache.clear(); this.hits.clear();
+    this.fns = [];
     this.gen = this.ex.hz_code_gen();
     if (failed) throw new Error(this.winInfo().error || 'could not load the program');
   }
@@ -105,30 +103,27 @@ export class Machine {
       this.drain();
       return st;
     }
+    // Dispatch runs inside the core; it only comes back here to run a
+    // translated block or to have a hot block translated.
     let n = 0;
-    while (st === 0) {
-      if (!ex.hz_runnable()) {
-        st = ex.hz_run(1);
-      } else {
-        const gen = ex.hz_code_gen();
-        if (gen !== this.gen) { this.gen = gen; this.cache.clear(); this.hits.clear(); this.stats.flushes++; }
+    for (;;) {
+      const gen = ex.hz_code_gen();
+      if (gen !== this.gen) { this.gen = gen; this.fns = []; this.stats.flushes++; }
+      st = ex.hz_dispatch(1 << 20);
+      if (st === 100) {
+        this.stats.calls++;
+        const r = this.fns[ex.hz_block_id()](Math.min(ex.hz_budget(), this.loopBudget));
+        if (r === 1) ex.hz_run(1);
+        else if (r === 2) ex.hz_run_block(10000);
+      } else if (st === 101) {
         const rip = ex.hz_rip();
-        let fn = this.cache.get(rip);
-        if (fn === undefined) {
-          const h = (this.hits.get(rip) || 0) + 1;
-          this.hits.set(rip, h);
-          if (h >= this.threshold) { fn = this.compile(rip); this.cache.set(rip, fn); }
-        }
-        if (fn) {
-          this.stats.calls++;
-          const r = fn(Math.min(ex.hz_budget(), this.loopBudget));
-          st = r === 1 ? ex.hz_run(1) : r === 2 ? ex.hz_run_block(10000) : 0;
-        } else {
-          st = ex.hz_run_block(10000);
-        }
+        const fn = this.compile(rip);
+        if (fn) { this.fns.push(fn); ex.hz_block_set(rip, this.fns.length - 1); }
+        else ex.hz_block_reject(rip);
+      } else if (st !== 0) {
+        break;
       }
-      if (st === 0) st = ex.hz_poll();
-      if ((++n & 255) === 0 && performance.now() > end) break;
+      if ((++n & 63) === 0 && performance.now() > end) { st = ex.hz_status(); break; }
     }
     this.drain();
     return st;
