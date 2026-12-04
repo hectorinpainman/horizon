@@ -40,6 +40,8 @@ pub struct Layout {
 }
 
 pub const MAX_INSNS: usize = 48;
+/// Shortest non-looping block worth translating.
+pub const MIN_BLOCK: usize = 6;
 
 // ------------------------------------------------------------------ decode
 
@@ -643,6 +645,11 @@ pub fn translate(mem: &mut Memory, rip: u64, code_pa: u64, lay: Layout) -> Optio
     let end_pc = pc;
     let n = list.len() as u64;
     let looping = matches!(list.last().unwrap().1, Ins::Jcc { target, .. } | Ins::Jmp { target } if target == rip);
+    // A short block that is not a loop costs more to enter (a call from
+    // JavaScript) than it saves; leave it to the interpreter.
+    if !looping && list.len() < MIN_BLOCK {
+        return None;
+    }
 
     // can the back edge skip building flags? (see module docs)
     let mut skip_flush = false;

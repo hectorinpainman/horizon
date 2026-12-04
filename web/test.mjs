@@ -78,7 +78,7 @@ for (const want of ['Hello from ring 3 on HORIZON!', 'Checksum: 1760913776615420
 if (oj.out.includes('SECURITY FAILURE')) osProblems.push('protection failed');
 console.log(oj.out);
 console.table([{
-  'test OS': 'boot + 6 programs',
+  'test OS': 'boot + 8 programs',
   instructions: Number(oi.icount).toLocaleString('en'),
   'interp MIPS': (Number(oi.icount) / oi.ms / 1000).toFixed(0),
   'JIT MIPS': (Number(oj.icount) / oj.ms / 1000).toFixed(0),
