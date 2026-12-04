@@ -1,0 +1,56 @@
+name: Build and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update -q && sudo apt-get install -y -q nasm
+      - name: Assemble test programs
+        working-directory: programs
+        run: for p in fib primes bench; do nasm -f bin $p.asm -o $p.bin; done
+      - name: Test core
+        working-directory: core
+        run: cargo test --release
+      - name: Build WebAssembly core
+        working-directory: core
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Assemble site
+        run: |
+          mkdir -p dist/programs
+          cp web/* dist/
+          cp core/target/wasm32-unknown-unknown/release/horizon_core.wasm dist/
+          cp programs/*.bin dist/programs/
+          ls -lR dist
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
