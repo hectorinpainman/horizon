@@ -2,7 +2,8 @@
 // WebAssembly block translator (JIT) for hot code and the interpreter for
 // everything else. Shared by index.html and test.mjs.
 
-export const STATUS = ['running', 'halted', 'page fault', 'invalid opcode', 'divide error'];
+export const STATUS = ['running', 'halted', 'page fault', 'invalid opcode', 'divide error', 'general protection fault', 'waiting for input', 'triple fault'];
+export const WAITING = 6;
 export const REG_NAMES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
 
 export async function loadCore(source) {
@@ -18,6 +19,7 @@ export class Machine {
     this.jit = jit;
     this.threshold = threshold;
     this.loopBudget = loopBudget;
+    this.clock = false;
     this.reset();
   }
 
@@ -28,6 +30,25 @@ export class Machine {
     this.gen = this.ex.hz_code_gen();
     this.stats = { blocks: 0, calls: 0, compileMs: 0, flushes: 0, rejected: 0 };
     this.output = '';
+  }
+
+  /** Boot from a HORIZON disk image (see tools/mkdisk.py). */
+  boot(disk) {
+    const ptr = this.ex.hz_disk_alloc(disk.length);
+    new Uint8Array(this.ex.memory.buffer, ptr, disk.length).set(disk);
+    if (this.ex.hz_boot() !== 0) throw new Error('not a bootable HORIZON disk');
+    this.cache.clear(); this.hits.clear();
+    this.gen = this.ex.hz_code_gen();
+  }
+
+  key(code) { this.ex.hz_key(code); }
+
+  /** The framebuffer as { w, h, pixels: Uint8Array (BGRA) }, or null. */
+  framebuffer() {
+    const ptr = this.ex.hz_fb_ptr();
+    if (!ptr) return null;
+    const w = this.ex.hz_fb_w(), h = this.ex.hz_fb_h();
+    return { w, h, pixels: new Uint8Array(this.ex.memory.buffer, ptr, w * h * 4) };
   }
 
   load(bin, at = 0x1000) {
@@ -55,34 +76,40 @@ export class Machine {
     return fn;
   }
 
-  /** Run for about `ms` milliseconds (or until the guest stops). Returns the status. */
+  /** Run for about `ms` milliseconds, until the guest stops, or until it
+   *  waits for input (status WAITING). Returns the status. */
   run(ms = 12) {
     const ex = this.ex, end = performance.now() + ms;
-    let st = ex.hz_status();
+    if (this.clock) ex.hz_set_clock(BigInt(Math.round(performance.now() * 1000)));
+    let st = ex.hz_poll();
     if (!this.jit) {
-      let chunk = 1 << 18;
-      while (st === 0 && performance.now() < end) st = ex.hz_run(chunk);
+      while (st === 0 && performance.now() < end) st = ex.hz_run(1 << 18);
       this.drain();
       return st;
     }
     let n = 0;
     while (st === 0) {
-      const gen = ex.hz_code_gen();
-      if (gen !== this.gen) { this.gen = gen; this.cache.clear(); this.hits.clear(); this.stats.flushes++; }
-      const rip = ex.hz_rip();
-      let fn = this.cache.get(rip);
-      if (fn === undefined) {
-        const h = (this.hits.get(rip) || 0) + 1;
-        this.hits.set(rip, h);
-        if (h >= this.threshold) { fn = this.compile(rip); this.cache.set(rip, fn); }
-      }
-      if (fn) {
-        this.stats.calls++;
-        if (fn(this.loopBudget) === 1) st = ex.hz_run(1);
-        else st = ex.hz_status();
+      if (!ex.hz_runnable()) {
+        st = ex.hz_run(1);
       } else {
-        st = ex.hz_run_block(10000);
+        const gen = ex.hz_code_gen();
+        if (gen !== this.gen) { this.gen = gen; this.cache.clear(); this.hits.clear(); this.stats.flushes++; }
+        const rip = ex.hz_rip();
+        let fn = this.cache.get(rip);
+        if (fn === undefined) {
+          const h = (this.hits.get(rip) || 0) + 1;
+          this.hits.set(rip, h);
+          if (h >= this.threshold) { fn = this.compile(rip); this.cache.set(rip, fn); }
+        }
+        if (fn) {
+          this.stats.calls++;
+          const r = fn(Math.min(ex.hz_budget(), this.loopBudget));
+          st = r === 1 ? ex.hz_run(1) : r === 2 ? ex.hz_run_block(10000) : 0;
+        } else {
+          st = ex.hz_run_block(10000);
+        }
       }
+      if (st === 0) st = ex.hz_poll();
       if ((++n & 255) === 0 && performance.now() > end) break;
     }
     this.drain();

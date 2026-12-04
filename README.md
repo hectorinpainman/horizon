@@ -12,10 +12,47 @@ swappable backends. It must run the same way on desktop browsers and on an iPad.
 | --- | --- | --- |
 | 0 | Browser capability report (WASM, SIMD, WebGPU, WebGL2, memory) | Done |
 | 1 | x86-64 interpreter running real 64-bit machine code | Done (integer subset) |
-| 2 | WebAssembly block translator (JIT), ≥3× the interpreter | Done (see CI table) |
-| 3 | Virtual computer: paging, interrupts, devices, storage | Next |
-| 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Planned |
+| 2 | WebAssembly block translator (JIT), ≥3× the interpreter | Done (30× on the hot loop) |
+| 3 | Virtual computer: paging, interrupts, devices, storage | Done: boots a test OS from disk |
+| 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Next |
 | 5 | PE32+ loader and selected Win32 APIs | Planned |
+
+## The HORIZON machine (Milestone 3)
+
+HORIZON is its own simple machine rather than a copy of a 1980s PC: the CPU
+is x86-64, the devices are a few I/O ports (`core/src/devices.rs`).
+
+- **CPU:** CPL 0/3, 4-level paging (2 MB and 1 GB pages, NX, write protect,
+  accessed/dirty bits) with a software TLB, GDT/TSS/IDT, exceptions with
+  error codes, double and triple faults, `syscall`/`sysret`, `int`/`iretq`,
+  `cli`/`sti`/`hlt`, control registers and MSRs, `rep movs`/`stos`, fs/gs bases.
+- **Devices:** timer (counts guest instructions, so runs are repeatable),
+  disk with DMA, 32-bit framebuffer, keyboard, host clock, power off.
+- **Boot:** firmware loads the file `kernel` from the disk to 1 MB and starts
+  it in 64-bit mode, CPL 0, paging off.
+- **Test OS** (`os/`): a small kernel that turns on paging, sets up the
+  GDT/TSS/IDT and syscalls, then runs every program on the disk in ring 3,
+  killing any that touches kernel memory or runs privileged instructions.
+
+The JIT translates addresses through the same TLB, and a full OS run gives
+bit-identical results (memory, registers, instruction count) with the JIT
+on or off; CI checks this in both the Rust tests and Node.
+
+## Windows compatibility levels (plan for Milestone 5)
+
+Programs will be tagged with the level of Windows API coverage they need,
+so each game only pays for the emulation it uses:
+
+| Level | Covers |
+| --- | --- |
+| 1 | Console programs: PE loader, process/thread basics, files, console I/O |
+| 2 | Simple windowed programs: windows, messages, GDI drawing, input, timers |
+| 3 | 2D games: DirectDraw / early Direct3D, sound, joystick |
+| 4 | 3D games: Direct3D 9-era graphics through HorizonGPU (WebGPU/WebGL2) |
+| 5 | Broad compatibility: DirectX 10/11-era APIs, more of the Win32 surface |
+
+Levels describe API coverage only; HORIZON does not try to make software
+believe it is running on real Windows hardware.
 
 ## Layout
 
@@ -23,6 +60,8 @@ swappable backends. It must run the same way on desktop browsers and on an iPad.
 core/       Rust engine (cpu.rs, memory.rs), WASM exports in lib.rs
   tests/    instruction tests and end-to-end program tests
 programs/   x86-64 test programs (NASM); output goes to debug port 0xE9
+os/         test kernel and ring-3 programs; build.sh makes os/disk.img
+tools/      mkdisk.py: builds HORIZON disk images
 web/        browser front end: machine viewer + capability report
   horizon.js  runtime shared by the page and the Node test (JIT dispatch)
   test.mjs    CI check: JIT vs interpreter, correctness and speed
@@ -32,7 +71,8 @@ web/        browser front end: machine viewer + capability report
 
 ```sh
 cd programs && for p in fib primes bench smc; do nasm -f bin $p.asm -o $p.bin; done
-cd ../core && cargo test --release
+cd .. && os/build.sh
+cd core && cargo test --release
 cargo build --release --target wasm32-unknown-unknown
 ```
 

@@ -3,8 +3,9 @@
 //! the wasmi runtime, laid out in its linear memory the same way the browser
 //! build lays it out in the core's memory.
 
-use horizon_core::cpu::Cpu;
-use horizon_core::jit::{translate, Layout};
+use horizon_core::cpu::{Cpu, Tlb, TlbRef};
+use horizon_core::devices::Devices;
+use horizon_core::jit::Layout;
 use horizon_core::memory::Memory;
 use horizon_core::{Machine, HALTED, RUNNING};
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use wasmi::{Engine, Linker, Memory as WMem, MemoryType, Module, Store, TypedFunc
 
 const CPU: u32 = 0x100;
 const PAGES: u32 = 0x1000;
+const TLB: u32 = 0x2000;
 const RAM: u32 = 0x10000;
 
 struct Jit {
@@ -37,8 +39,11 @@ impl Jit {
         let base = wmem.data_mut(&mut store).as_mut_ptr();
         // SAFETY: the wasmi memory is never grown, so the pointers stay valid.
         let mem = unsafe { Memory::from_raw(base.add(RAM as usize), ram, base.add(PAGES as usize)) };
-        let m = Machine { cpu: Cpu::new(), mem, last: None };
-        let lay = Layout { cpu: CPU, ram: RAM, ram_size: ram as u64, pages: PAGES };
+        let mut cpu = Cpu::new();
+        // SAFETY: as above; the TLB region is 8-byte aligned and unused otherwise.
+        cpu.tlb = unsafe { TlbRef::from_raw(base.add(TLB as usize) as *mut Tlb) };
+        let m = Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new() };
+        let lay = Layout { cpu: CPU, ram: RAM, pages: PAGES, tlb: TLB };
         Jit { engine, store, wmem, m, lay, cache: HashMap::new(), hits: HashMap::new(), gen: 0, threshold: 2, blocks: 0, calls: 0 }
     }
 
@@ -52,6 +57,7 @@ impl Jit {
         d[at + 128..at + 136].copy_from_slice(&c.rip.to_le_bytes());
         d[at + 136..at + 144].copy_from_slice(&c.rflags.to_le_bytes());
         d[at + 144..at + 152].copy_from_slice(&c.icount.to_le_bytes());
+        d[at + 152..at + 160].copy_from_slice(&c.cpl.to_le_bytes());
     }
     fn sync_in(&mut self) {
         let d = self.wmem.data(&self.store);
@@ -63,10 +69,11 @@ impl Jit {
         self.m.cpu.rip = rd(128);
         self.m.cpu.rflags = rd(136);
         self.m.cpu.icount = rd(144);
+        self.m.cpu.cpl = rd(152);
     }
 
     fn compile(&mut self, rip: u64) -> Option<TypedFunc<i32, i32>> {
-        let code = translate(&mut self.m.mem, rip, self.lay)?;
+        let code = self.m.translate_block(rip, self.lay)?;
         let module = Module::new(&self.engine, &code[..]).expect("generated module must validate");
         let mut linker = Linker::<()>::new(&self.engine);
         linker.define("env", "memory", self.wmem).unwrap();
@@ -78,11 +85,18 @@ impl Jit {
     /// Same dispatch loop as web/horizon.js.
     fn run(&mut self, budget: i32, limit: u64) -> u32 {
         while self.m.cpu.icount < limit {
-            if self.m.last.is_some() {
+            if self.m.last.is_some() || !self.m.service() || self.m.last.is_some() {
                 break;
             }
-            if self.m.mem.code_gen != self.gen {
-                self.gen = self.m.mem.code_gen;
+            if self.m.cpu.idle {
+                continue;
+            }
+            if self.m.cpu.inhibit {
+                self.m.run(1);
+                continue;
+            }
+            if self.m.code_gen() != self.gen {
+                self.gen = self.m.code_gen();
                 self.cache.clear();
                 self.hits.clear();
             }
@@ -104,11 +118,18 @@ impl Jit {
             match f {
                 Some(f) => {
                     self.sync_out();
-                    let st = f.call(&mut self.store, budget).unwrap();
+                    let b = (self.m.budget() as i64).min(budget as i64) as i32;
+                    let st = f.call(&mut self.store, b).unwrap();
                     self.sync_in();
                     self.calls += 1;
-                    if st == 1 {
-                        self.m.run(1);
+                    match st {
+                        1 => {
+                            self.m.run(1);
+                        }
+                        2 => {
+                            self.m.run_block(10_000);
+                        }
+                        _ => {}
                     }
                 }
                 None => {
@@ -331,4 +352,35 @@ fn faults_hand_back_to_interpreter() {
     j.hits.insert(0, 5);
     assert_ne!(j.run(100, u64::MAX), RUNNING);
     same(&a, &j.m, "fault");
+}
+
+#[test]
+fn test_os_matches_interpreter() {
+    let disk = include_bytes!("../../os/disk.img").to_vec();
+    let mut a = Machine::new(16 << 20);
+    a.boot(disk.clone()).unwrap();
+    a.run(5_000_000_000);
+    assert_eq!(a.status(), HALTED);
+    let mut j = Jit::new(16 << 20);
+    j.m.boot(disk).unwrap();
+    j.run(1_000_000, u64::MAX);
+    if a.cpu.output != j.m.cpu.output || a.cpu.icount != j.m.cpu.icount {
+        eprintln!("icount {} vs {}", a.cpu.icount, j.m.cpu.icount);
+        for (k, (x, y)) in a.irq_log.iter().zip(j.m.irq_log.iter()).enumerate() {
+            if x != y {
+                eprintln!("irq #{k}: interp {:?} jit {:?}", x, y);
+                break;
+            }
+        }
+        let (x, y) = (String::from_utf8_lossy(&a.cpu.output), String::from_utf8_lossy(&j.m.cpu.output));
+        for (l1, l2) in x.lines().zip(y.lines()) {
+            if l1 != l2 {
+                eprintln!("interp: {l1}\njit:    {l2}");
+            }
+        }
+    }
+    same(&a, &j.m, "test OS");
+    assert_eq!(a.mem.slice(0, 16 << 20).unwrap(), j.m.mem.slice(0, 16 << 20).unwrap(), "test OS: memory");
+    assert!(j.blocks > 20, "blocks {}", j.blocks);
+    eprintln!("test OS: {} blocks translated, {} block runs, {} instructions", j.blocks, j.calls, j.m.cpu.icount);
 }

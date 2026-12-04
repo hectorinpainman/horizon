@@ -1,8 +1,9 @@
-//! x86-64 interpreter (Milestone 1).
+//! x86-64 CPU: interpreter (Milestone 1) plus system architecture
+//! (Milestone 3): privilege levels, 4-level paging with a software TLB,
+//! interrupts and exceptions through the IDT, syscall/sysret, port I/O.
 //!
-//! Long mode, flat addressing, user-level integer instructions. Every
-//! instruction is decoded and executed directly; the WebAssembly block
-//! translator (Milestone 2) will sit in front of this and fall back to it.
+//! The machine starts in 64-bit mode at CPL 0 with paging off (addresses
+//! are physical). Setting CR0.PG turns on x86-64 4-level paging.
 
 use crate::memory::{Fault, Memory};
 
@@ -15,21 +16,138 @@ pub const OF: u64 = 1 << 11;
 /// Port that guest programs write characters to (Bochs/QEMU debug-console convention).
 pub const DEBUG_PORT: u16 = 0xE9;
 
+pub const IF: u64 = 1 << 9;
+pub const DF: u64 = 1 << 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exception {
+    /// `hlt` with interrupts off, or power off.
     Halt,
-    PageFault(Fault),
+    /// Physical address outside RAM (a machine error, not a guest #PF).
+    Bus(Fault),
+    PageFault { addr: u64, code: u32 },
     InvalidOpcode { rip: u64, opcode: u32 },
     DivideError { rip: u64 },
+    GeneralProtection { code: u32 },
+    /// An exception could not be delivered even as a double fault.
+    TripleFault,
+}
+
+impl Exception {
+    /// Interrupt vector and optional error code, for delivery to the guest.
+    pub fn vector(&self) -> Option<(u8, Option<u32>)> {
+        match *self {
+            Exception::DivideError { .. } => Some((0, None)),
+            Exception::InvalidOpcode { .. } => Some((6, None)),
+            Exception::GeneralProtection { code } => Some((13, Some(code))),
+            Exception::PageFault { code, .. } => Some((14, Some(code))),
+            _ => None,
+        }
+    }
 }
 
 impl From<Fault> for Exception {
     fn from(f: Fault) -> Self {
-        Exception::PageFault(f)
+        Exception::Bus(f)
     }
 }
 
+/// Port I/O devices (everything except the debug console on 0xE9).
+pub trait Io {
+    fn port_in(&mut self, port: u16, size: u8) -> u64;
+    /// `now` is the guest instruction count at this instruction.
+    fn port_out(&mut self, port: u16, size: u8, val: u64, mem: &mut Memory, now: u64);
+}
+
+/// No devices (used by tests that only need a CPU).
+pub struct NoIo;
+impl Io for NoIo {
+    fn port_in(&mut self, _: u16, _: u8) -> u64 {
+        0
+    }
+    fn port_out(&mut self, _: u16, _: u8, _: u64, _: &mut Memory, _: u64) {}
+}
+
+// ---- software TLB, shared with JIT-generated code ----
+
+pub const TLB_SIZE: usize = 1024;
+pub const TLB_W: u32 = 8 * TLB_SIZE as u32;
+pub const TLB_X: u32 = 16 * TLB_SIZE as u32;
+pub const TLB_PHYS: u32 = 24 * TLB_SIZE as u32;
+
+/// Entry i covers virtual page `vpn` when `tag == tlb_key(vpn, user)`.
+/// Separate tag arrays say whether reads, writes and instruction fetches are
+/// allowed; `phys` is the physical page address.
+#[repr(C)]
+pub struct Tlb {
+    pub r: [u64; TLB_SIZE],
+    pub w: [u64; TLB_SIZE],
+    pub x: [u64; TLB_SIZE],
+    pub phys: [u64; TLB_SIZE],
+}
+
+/// The TLB, either owned or placed in memory the host provides (tests put
+/// it inside a WebAssembly memory so generated code can see it).
+pub struct TlbRef {
+    ptr: *mut Tlb,
+    _own: Option<Box<Tlb>>,
+}
+
+impl TlbRef {
+    fn new() -> Self {
+        let mut b = Box::new(Tlb { r: [0; TLB_SIZE], w: [0; TLB_SIZE], x: [0; TLB_SIZE], phys: [0; TLB_SIZE] });
+        TlbRef { ptr: &mut *b, _own: Some(b) }
+    }
+    /// # Safety
+    /// `ptr` must stay valid, aligned and unmoved while the CPU uses it.
+    pub unsafe fn from_raw(ptr: *mut Tlb) -> Self {
+        TlbRef { ptr, _own: None }
+    }
+    pub fn addr(&self) -> usize {
+        self.ptr as usize
+    }
+}
+
+impl std::ops::Deref for TlbRef {
+    type Target = Tlb;
+    fn deref(&self) -> &Tlb {
+        unsafe { &*self.ptr }
+    }
+}
+impl std::ops::DerefMut for TlbRef {
+    fn deref_mut(&mut self) -> &mut Tlb {
+        unsafe { &mut *self.ptr }
+    }
+}
+
+#[inline]
+pub fn tlb_key(vpn: u64, user: bool) -> u64 {
+    ((vpn << 1) | user as u64) + 1
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Acc {
+    Read,
+    Write,
+    Exec,
+}
+
+pub const MSR_EFER: u32 = 0xC000_0080;
+pub const MSR_STAR: u32 = 0xC000_0081;
+pub const MSR_LSTAR: u32 = 0xC000_0082;
+pub const MSR_SFMASK: u32 = 0xC000_0084;
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KGS_BASE: u32 = 0xC000_0102;
+
+pub const CR0_PG: u64 = 1 << 31;
+pub const CR0_WP: u64 = 1 << 16;
+pub const EFER_SCE: u64 = 1;
+pub const EFER_NXE: u64 = 1 << 11;
+
 type R<T> = Result<T, Exception>;
+
+const GP0: Exception = Exception::GeneralProtection { code: 0 };
 
 #[derive(Clone, Copy)]
 enum Rm {
@@ -44,24 +162,54 @@ struct ModRm {
     rm: Rm,
 }
 
-/// The first four fields are read and written directly by JIT-generated
+/// The first five fields are read and written directly by JIT-generated
 /// code, so their layout is fixed: regs at 0, rip at 128, rflags at 136,
-/// icount at 144.
+/// icount at 144, cpl at 152.
 #[repr(C)]
 pub struct Cpu {
     pub regs: [u64; 16],
     pub rip: u64,
     pub rflags: u64,
     pub icount: u64,
+    pub cpl: u64,
     pub output: Vec<u8>,
     /// Set by `step` when the instruction was a jump, call or return.
     pub branched: bool,
+    /// `hlt` executed with interrupts on: waiting for an interrupt.
+    pub idle: bool,
+    /// Interrupts are held off for one instruction after `sti`.
+    pub inhibit: bool,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub star: u64,
+    pub lstar: u64,
+    pub sfmask: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub kgs_base: u64,
+    pub gdt: (u64, u16),
+    pub idt: (u64, u16),
+    pub tr_base: u64,
+    pub cs: u16,
+    pub ss: u16,
+    /// Bumped whenever address translation changes (CR3 write, invlpg,
+    /// paging switched); translated blocks must then be discarded.
+    pub map_gen: u64,
+    pub tlb: TlbRef,
     rex: u8,
+    seg: u64,
+    /// The last instruction may have made an interrupt deliverable (device
+    /// write, or interrupts switched on): the run loop must stop and check.
+    pub recheck: bool,
 }
 
 pub const OFF_RIP: u32 = 128;
 pub const OFF_RFLAGS: u32 = 136;
 pub const OFF_ICOUNT: u32 = 144;
+pub const OFF_CPL: u32 = 152;
 
 #[inline]
 fn mask(size: u8) -> u64 {
@@ -91,30 +239,68 @@ impl Default for Cpu {
 
 impl Cpu {
     pub fn new() -> Self {
-        Cpu { regs: [0; 16], rip: 0, rflags: 0x2, icount: 0, output: Vec::new(), branched: false, rex: 0 }
+        Cpu {
+            regs: [0; 16],
+            rip: 0,
+            rflags: 0x2,
+            icount: 0,
+            cpl: 0,
+            output: Vec::new(),
+            branched: false,
+            idle: false,
+            inhibit: false,
+            cr0: 0,
+            cr2: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+            star: 0,
+            lstar: 0,
+            sfmask: 0,
+            fs_base: 0,
+            gs_base: 0,
+            kgs_base: 0,
+            gdt: (0, 0),
+            idt: (0, 0),
+            tr_base: 0,
+            cs: 0x08,
+            ss: 0x10,
+            map_gen: 0,
+            tlb: TlbRef::new(),
+            rex: 0,
+            seg: 0,
+            recheck: false,
+        }
     }
 
+    /// Reset to the power-on state, keeping the TLB allocation (and so its
+    /// address, which translated code refers to).
     pub fn reset(&mut self, entry: u64, stack: u64) {
+        let tlb = std::mem::replace(&mut self.tlb, unsafe { TlbRef::from_raw(std::ptr::null_mut()) });
+        let gen = self.map_gen + 1;
         *self = Cpu::new();
+        self.tlb = tlb;
+        self.flush_tlb();
+        self.map_gen = gen;
         self.rip = entry;
         self.regs[4] = stack;
     }
 
     // ---------- fetch ----------
     #[inline]
-    fn fetch(&mut self, mem: &Memory, size: u8) -> R<u64> {
-        let v = mem.read(self.rip, size)?;
+    fn fetch(&mut self, mem: &mut Memory, size: u8) -> R<u64> {
+        let v = self.vread(mem, self.rip, size, Acc::Exec)?;
         self.rip = self.rip.wrapping_add(size as u64);
         Ok(v)
     }
     #[inline]
-    fn imm(&mut self, mem: &Memory, size: u8) -> R<u64> {
+    fn imm(&mut self, mem: &mut Memory, size: u8) -> R<u64> {
         // immediates are at most 32 bits and sign-extended for 64-bit operands
         let s = if size == 8 { 4 } else { size };
         Ok(sx(self.fetch(mem, s)?, s) & mask(size))
     }
 
-    fn modrm(&mut self, mem: &Memory) -> R<ModRm> {
+    fn modrm(&mut self, mem: &mut Memory) -> R<ModRm> {
         let b = self.fetch(mem, 1)? as u8;
         let md = b >> 6;
         let reg = ((b >> 3) & 7) | ((self.rex & 4) << 1);
@@ -156,8 +342,8 @@ impl Cpu {
     #[inline]
     fn ea(&self, rm: Rm) -> u64 {
         match rm {
-            Rm::Mem(a, true) => a.wrapping_add(self.rip),
-            Rm::Mem(a, false) => a,
+            Rm::Mem(a, true) => a.wrapping_add(self.rip).wrapping_add(self.seg),
+            Rm::Mem(a, false) => a.wrapping_add(self.seg),
             Rm::Reg(_) => 0,
         }
     }
@@ -185,10 +371,10 @@ impl Cpu {
         }
     }
     #[inline]
-    fn read_rm(&self, mem: &Memory, rm: Rm, size: u8) -> R<u64> {
+    fn read_rm(&mut self, mem: &mut Memory, rm: Rm, size: u8) -> R<u64> {
         match rm {
             Rm::Reg(n) => Ok(self.get_reg(n, size)),
-            _ => Ok(mem.read(self.ea(rm), size)?),
+            _ => self.vread(mem, self.ea(rm), size, Acc::Read),
         }
     }
     #[inline]
@@ -198,17 +384,19 @@ impl Cpu {
                 self.set_reg(n, size, v);
                 Ok(())
             }
-            _ => Ok(mem.write(self.ea(rm), size, v)?),
+            _ => self.vwrite(mem, self.ea(rm), size, v),
         }
     }
 
     // ---------- stack ----------
     fn push(&mut self, mem: &mut Memory, v: u64) -> R<()> {
-        self.regs[4] = self.regs[4].wrapping_sub(8);
-        Ok(mem.write(self.regs[4], 8, v)?)
+        let sp = self.regs[4].wrapping_sub(8);
+        self.vwrite(mem, sp, 8, v)?;
+        self.regs[4] = sp;
+        Ok(())
     }
-    fn pop(&mut self, mem: &Memory) -> R<u64> {
-        let v = mem.read(self.regs[4], 8)?;
+    fn pop(&mut self, mem: &mut Memory) -> R<u64> {
+        let v = self.vread(mem, self.regs[4], 8, Acc::Read)?;
         self.regs[4] = self.regs[4].wrapping_add(8);
         Ok(v)
     }
@@ -325,49 +513,59 @@ impl Cpu {
 
     // ---------- execution ----------
     /// Run up to `max` instructions.
-    pub fn run(&mut self, mem: &mut Memory, max: u64) -> Result<u64, Exception> {
+    pub fn run(&mut self, mem: &mut Memory, io: &mut dyn Io, max: u64) -> Result<u64, Exception> {
         let start = self.icount;
         for _ in 0..max {
             let rip = self.rip;
-            if let Err(e) = self.step(mem) {
+            if let Err(e) = self.step(mem, io) {
                 if !matches!(e, Exception::Halt) {
                     self.rip = rip; // fault leaves RIP at the faulting instruction
                 }
                 return Err(e);
             }
-        }
-        Ok(self.icount - start)
-    }
-
-    /// Run until a jump, call or return has executed (or `max` instructions).
-    pub fn run_block(&mut self, mem: &mut Memory, max: u64) -> Result<u64, Exception> {
-        let start = self.icount;
-        for _ in 0..max {
-            let rip = self.rip;
-            if let Err(e) = self.step(mem) {
-                if !matches!(e, Exception::Halt) {
-                    self.rip = rip;
-                }
-                return Err(e);
-            }
-            if self.branched {
+            if self.idle || self.inhibit || self.recheck {
                 break;
             }
         }
         Ok(self.icount - start)
     }
 
-    pub fn step(&mut self, mem: &mut Memory) -> R<()> {
+    /// Run until a jump, call or return has executed (or `max` instructions).
+    pub fn run_block(&mut self, mem: &mut Memory, io: &mut dyn Io, max: u64) -> Result<u64, Exception> {
+        let start = self.icount;
+        for _ in 0..max {
+            let rip = self.rip;
+            if let Err(e) = self.step(mem, io) {
+                if !matches!(e, Exception::Halt) {
+                    self.rip = rip;
+                }
+                return Err(e);
+            }
+            if self.branched || self.idle || self.inhibit || self.recheck {
+                break;
+            }
+        }
+        Ok(self.icount - start)
+    }
+
+    pub fn step(&mut self, mem: &mut Memory, io: &mut dyn Io) -> R<()> {
         let start = self.rip;
         self.rex = 0;
+        self.seg = 0;
         self.branched = false;
+        self.inhibit = false;
+        let if_before = self.rflags & IF;
+        self.recheck = false;
         let mut op16 = false;
+        let mut rep = false;
         let mut op = self.fetch(mem, 1)? as u8;
-        // legacy prefixes we accept and mostly ignore
         loop {
             match op {
                 0x66 => op16 = true,
-                0x2e | 0x3e | 0x26 | 0x36 | 0x64 | 0x65 | 0xf0 | 0xf2 | 0xf3 => {}
+                0x64 => self.seg = self.fs_base,
+                0x65 => self.seg = self.gs_base,
+                0xf2 | 0xf3 => rep = true,
+                0x2e | 0x3e | 0x26 | 0x36 | 0xf0 => {}
                 _ => break,
             }
             op = self.fetch(mem, 1)? as u8;
@@ -535,10 +733,21 @@ impl Cpu {
                 let v = self.imm(mem, size)?;
                 self.write_rm(mem, m.rm, size, v)?;
             }
-            0xe6 | 0xee => {
-                let port = if op == 0xe6 { self.fetch(mem, 1)? as u16 } else { self.regs[2] as u16 };
-                if port == DEBUG_PORT {
+            0xe4 | 0xe5 | 0xec | 0xed | 0xe6 | 0xe7 | 0xee | 0xef => {
+                let port = if op & 8 == 0 { self.fetch(mem, 1)? as u16 } else { self.regs[2] as u16 };
+                if self.cpl != 0 {
+                    return Err(GP0);
+                }
+                let size = if op & 1 == 0 { 1 } else if op16 { 2 } else { 4 };
+                if op & 2 == 0 {
+                    let v = io.port_in(port, size);
+                    self.set_reg(0, size, v);
+                } else if port == DEBUG_PORT {
                     self.output.push(self.regs[0] as u8);
+                } else {
+                    let v = self.regs[0] & mask(size);
+                    io.port_out(port, size, v, mem, self.icount);
+                    self.recheck = true;
                 }
             }
             0xe8 => {
@@ -556,9 +765,64 @@ impl Cpu {
                 self.rip = self.rip.wrapping_add(d);
             }
             0xf4 => {
+                if self.cpl != 0 {
+                    return Err(GP0);
+                }
                 self.icount += 1;
-                return Err(Exception::Halt);
+                if self.rflags & IF == 0 {
+                    return Err(Exception::Halt);
+                }
+                self.idle = true;
+                return Ok(());
             }
+            0xfa | 0xfb => {
+                if self.cpl != 0 {
+                    return Err(GP0);
+                }
+                if op == 0xfa {
+                    self.rflags &= !IF;
+                } else {
+                    self.inhibit = self.rflags & IF == 0;
+                    self.rflags |= IF;
+                }
+            }
+            0xfc => self.rflags &= !DF,
+            0xfd => self.rflags |= DF,
+            0x9c => {
+                let f = self.rflags;
+                self.push(mem, f & 0x3f_7fd5)?;
+            }
+            0x9d => {
+                let v = self.pop(mem)?;
+                let keep = if self.cpl == 0 { 0 } else { IF | 0x3000 };
+                self.rflags = ((v & 0x3f_7fd5 & !keep) | (self.rflags & keep)) | 2;
+            }
+            0xcd => {
+                let v = self.fetch(mem, 1)? as u8;
+                self.icount += 1;
+                self.software_interrupt(mem, v)?;
+                self.branched = true;
+                return Ok(());
+            }
+            0xcf => {
+                if self.cpl != 0 {
+                    return Err(GP0);
+                }
+                self.iret(mem)?;
+            }
+            0x8c => {
+                let m = self.modrm(mem)?;
+                let v = match m.reg & 7 { 1 => self.cs, 2 => self.ss, _ => 0 } as u64;
+                self.write_rm(mem, m.rm, 2, v)?;
+            }
+            0x8e => {
+                let m = self.modrm(mem)?;
+                let v = self.read_rm(mem, m.rm, 2)? as u16;
+                if m.reg & 7 == 2 {
+                    self.ss = v;
+                }
+            }
+            0xa4 | 0xa5 | 0xaa | 0xab => self.string_op(mem, op, osz, rep)?,
             0xf5 => self.rflags ^= CF,
             0xf8 => self.rflags &= !CF,
             0xf9 => self.rflags |= CF,
@@ -592,7 +856,10 @@ impl Cpu {
             0x0f => self.two_byte(mem, osz, start)?,
             _ => return Err(ud(op as u32)),
         }
-        self.branched = matches!(op, 0x70..=0x7f | 0xc3 | 0xe8 | 0xe9 | 0xeb | 0xff | 0x0f);
+        self.branched = matches!(op, 0x70..=0x7f | 0xc3 | 0xcf | 0xe8 | 0xe9 | 0xeb | 0xff | 0x0f);
+        if self.rflags & IF > if_before {
+            self.recheck = true;
+        }
         self.icount += 1;
         Ok(())
     }
@@ -686,9 +953,103 @@ impl Cpu {
 
     fn two_byte(&mut self, mem: &mut Memory, osz: u8, start: u64) -> R<()> {
         let op = self.fetch(mem, 1)? as u8;
+        let priv_ok = self.cpl == 0;
         match op {
             0x1f => {
                 self.modrm(mem)?; // multi-byte nop
+            }
+            0x0b => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f0b }),
+            0x00 => {
+                let m = self.modrm(mem)?;
+                if m.reg & 7 != 3 {
+                    return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f00 });
+                }
+                if !priv_ok {
+                    return Err(GP0);
+                }
+                let sel = self.read_rm(mem, m.rm, 2)?;
+                self.load_tr(mem, sel as u16)?;
+            }
+            0x01 => {
+                let m = self.modrm(mem)?;
+                if !priv_ok {
+                    return Err(GP0);
+                }
+                let sub = m.reg & 7;
+                match (sub, m.rm) {
+                    (2 | 3, Rm::Mem(..)) => {
+                        let a = self.ea(m.rm);
+                        let limit = self.vread(mem, a, 2, Acc::Read)? as u16;
+                        let base = self.vread(mem, a + 2, 8, Acc::Read)?;
+                        if sub == 2 { self.gdt = (base, limit) } else { self.idt = (base, limit) }
+                    }
+                    (0 | 1, Rm::Mem(..)) => {
+                        let (base, limit) = if sub == 0 { self.gdt } else { self.idt };
+                        let a = self.ea(m.rm);
+                        self.vwrite(mem, a, 2, limit as u64)?;
+                        self.vwrite(mem, a + 2, 8, base)?;
+                    }
+                    (7, Rm::Mem(..)) => {
+                        let a = self.ea(m.rm);
+                        self.invlpg(a);
+                    }
+                    (7, Rm::Reg(_)) => {
+                        // swapgs (0f 01 f8)
+                        std::mem::swap(&mut self.gs_base, &mut self.kgs_base);
+                    }
+                    _ => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f01 }),
+                }
+            }
+            0x05 => {
+                self.syscall()?;
+                self.branched = true;
+            }
+            0x07 => {
+                if !priv_ok {
+                    return Err(GP0);
+                }
+                self.sysret();
+                self.branched = true;
+            }
+            0x20 | 0x22 => {
+                let m = self.modrm(mem)?;
+                if !priv_ok {
+                    return Err(GP0);
+                }
+                let gpr = match m.rm { Rm::Reg(n) => n, _ => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f00 | op as u32 }) };
+                let cr = m.reg;
+                if op == 0x20 {
+                    let v = match cr { 0 => self.cr0, 2 => self.cr2, 3 => self.cr3, 4 => self.cr4, _ => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f20 }) };
+                    self.regs[gpr as usize] = v;
+                } else {
+                    let v = self.regs[gpr as usize];
+                    match cr {
+                        0 => { self.cr0 = v; self.flush_tlb(); }
+                        2 => self.cr2 = v,
+                        3 => { self.cr3 = v; self.flush_tlb(); }
+                        4 => { self.cr4 = v; self.flush_tlb(); }
+                        _ => return Err(Exception::InvalidOpcode { rip: start, opcode: 0x0f22 }),
+                    }
+                }
+            }
+            0x30 | 0x32 => {
+                if !priv_ok {
+                    return Err(GP0);
+                }
+                let msr = self.regs[1] as u32;
+                if op == 0x30 {
+                    let v = (self.regs[2] << 32) | (self.regs[0] & 0xffff_ffff);
+                    self.wrmsr(msr, v)?;
+                } else {
+                    let v = self.rdmsr(msr)?;
+                    self.regs[0] = v & 0xffff_ffff;
+                    self.regs[2] = v >> 32;
+                }
+            }
+            0x31 => {
+                // rdtsc: instruction count stands in for the time-stamp counter
+                self.regs[0] = self.icount & 0xffff_ffff;
+                self.regs[2] = self.icount >> 32;
             }
             0x40..=0x4f => {
                 let m = self.modrm(mem)?;
@@ -744,4 +1105,364 @@ impl Cpu {
         }
         Ok(())
     }
+}
+
+// ===================================================================
+// System architecture: MMU, privilege, interrupts (Milestone 3)
+// ===================================================================
+
+const PTE_P: u64 = 1;
+const PTE_W: u64 = 2;
+const PTE_U: u64 = 4;
+const PTE_A: u64 = 1 << 5;
+const PTE_D: u64 = 1 << 6;
+const PTE_PS: u64 = 1 << 7;
+const PTE_NX: u64 = 1 << 63;
+const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+impl Cpu {
+    pub fn paging(&self) -> bool {
+        self.cr0 & CR0_PG != 0
+    }
+
+    pub fn flush_tlb(&mut self) {
+        let t = &mut *self.tlb;
+        t.r.fill(0);
+        t.w.fill(0);
+        t.x.fill(0);
+        self.map_gen += 1;
+    }
+
+    pub fn invlpg(&mut self, va: u64) {
+        let i = ((va >> 12) as usize) & (TLB_SIZE - 1);
+        self.tlb.r[i] = 0;
+        self.tlb.w[i] = 0;
+        self.tlb.x[i] = 0;
+        self.map_gen += 1;
+    }
+
+    /// Translate a virtual address. Uses the TLB, walking the page tables
+    /// (and filling the TLB) on a miss.
+    #[inline]
+    pub fn translate(&mut self, mem: &mut Memory, va: u64, acc: Acc) -> R<u64> {
+        let vpn = va >> 12;
+        let i = (vpn as usize) & (TLB_SIZE - 1);
+        let key = tlb_key(vpn, self.cpl == 3);
+        let hit = match acc {
+            Acc::Read => self.tlb.r[i] == key,
+            Acc::Write => self.tlb.w[i] == key,
+            Acc::Exec => self.tlb.x[i] == key,
+        };
+        if hit {
+            return Ok(self.tlb.phys[i] | (va & 0xfff));
+        }
+        self.walk(mem, va, acc)
+    }
+
+    fn walk(&mut self, mem: &mut Memory, va: u64, acc: Acc) -> R<u64> {
+        let vpn = va >> 12;
+        let user = self.cpl == 3;
+        let i = (vpn as usize) & (TLB_SIZE - 1);
+        let key = tlb_key(vpn, user);
+        if !self.paging() {
+            let page = va & !0xfff;
+            if page.checked_add(4096).map_or(true, |e| e > mem.size() as u64) {
+                return Err(Exception::Bus(Fault { addr: va }));
+            }
+            self.tlb_fill(i, key, page, true, true, true);
+            return Ok(va);
+        }
+        // canonical address check
+        if ((va as i64) << 16 >> 16) as u64 != va {
+            return Err(GP0);
+        }
+        let pf = |present: bool, cpu: &Cpu| Exception::PageFault {
+            addr: va,
+            code: present as u32
+                | ((acc == Acc::Write) as u32) << 1
+                | (user as u32) << 2
+                | ((acc == Acc::Exec && cpu.efer & EFER_NXE != 0) as u32) << 4,
+        };
+        let mut table = self.cr3 & ADDR_MASK;
+        let (mut can_w, mut can_u, mut nx) = (true, true, false);
+        let mut level = 4;
+        let (leaf_addr, leaf, page) = loop {
+            let idx = (va >> (12 + 9 * (level - 1))) & 511;
+            let ea = table + idx * 8;
+            let e = mem.read(ea, 8)?;
+            if e & PTE_P == 0 {
+                self.cr2 = va;
+                return Err(pf(false, self));
+            }
+            can_w &= e & PTE_W != 0;
+            can_u &= e & PTE_U != 0;
+            nx |= e & PTE_NX != 0 && self.efer & EFER_NXE != 0;
+            if e & PTE_A == 0 {
+                mem.write(ea, 8, e | PTE_A)?;
+            }
+            if level == 1 || (e & PTE_PS != 0 && level <= 3) {
+                let span = 12 + 9 * (level - 1);
+                let base = e & ADDR_MASK & !((1u64 << span) - 1);
+                break (ea, e | PTE_A, base | (va & ((1u64 << span) - 1) & !0xfff));
+            }
+            table = e & ADDR_MASK;
+            level -= 1;
+        };
+        let wp = self.cr0 & CR0_WP != 0;
+        let ok = match acc {
+            Acc::Read => !user || can_u,
+            Acc::Write => (!user || can_u) && (can_w || (!user && !wp)),
+            Acc::Exec => (!user || can_u) && !nx,
+        };
+        if !ok {
+            self.cr2 = va;
+            return Err(pf(true, self));
+        }
+        if page.checked_add(4096).map_or(true, |e| e > mem.size() as u64) {
+            return Err(Exception::Bus(Fault { addr: page }));
+        }
+        let mut dirty = leaf & PTE_D != 0;
+        if acc == Acc::Write && !dirty {
+            mem.write(leaf_addr, 8, leaf | PTE_D)?;
+            dirty = true;
+        }
+        let r = !user || can_u;
+        let w = r && (can_w || (!user && !wp)) && dirty;
+        let x = r && !nx;
+        self.tlb_fill(i, key, page, r, w, x);
+        Ok(page | (va & 0xfff))
+    }
+
+    fn tlb_fill(&mut self, i: usize, key: u64, page: u64, r: bool, w: bool, x: bool) {
+        let t = &mut *self.tlb;
+        t.r[i] = if r { key } else { 0 };
+        t.w[i] = if w { key } else { 0 };
+        t.x[i] = if x { key } else { 0 };
+        t.phys[i] = page;
+    }
+
+    /// Read through the MMU. Accesses that cross a page are split.
+    pub fn vread(&mut self, mem: &mut Memory, va: u64, size: u8, acc: Acc) -> R<u64> {
+        if (va & 0xfff) + size as u64 <= 4096 {
+            let pa = self.translate(mem, va, acc)?;
+            return Ok(mem.read(pa, size)?);
+        }
+        let mut v = 0u64;
+        for k in 0..size as u64 {
+            let pa = self.translate(mem, va.wrapping_add(k), acc)?;
+            v |= mem.read(pa, 1)? << (8 * k);
+        }
+        Ok(v)
+    }
+
+    pub fn vwrite(&mut self, mem: &mut Memory, va: u64, size: u8, v: u64) -> R<()> {
+        if (va & 0xfff) + size as u64 <= 4096 {
+            let pa = self.translate(mem, va, Acc::Write)?;
+            return Ok(mem.write(pa, size, v)?);
+        }
+        // translate both pages first so a fault leaves memory untouched
+        let last = va.wrapping_add(size as u64 - 1);
+        self.translate(mem, va, Acc::Write)?;
+        self.translate(mem, last, Acc::Write)?;
+        for k in 0..size as u64 {
+            let pa = self.translate(mem, va.wrapping_add(k), Acc::Write)?;
+            mem.write(pa, 1, (v >> (8 * k)) & 0xff)?;
+        }
+        Ok(())
+    }
+
+    fn load_tr(&mut self, mem: &mut Memory, sel: u16) -> R<()> {
+        let d = self.gdt.0 + (sel as u64 & !7);
+        let lo = self.vread(mem, d, 8, Acc::Read)?;
+        let hi = self.vread(mem, d + 8, 8, Acc::Read)?;
+        self.tr_base = ((lo >> 16) & 0xff_ffff) | (((lo >> 56) & 0xff) << 24) | ((hi & 0xffff_ffff) << 32);
+        Ok(())
+    }
+
+    fn wrmsr(&mut self, msr: u32, v: u64) -> R<()> {
+        match msr {
+            MSR_EFER => self.efer = v,
+            MSR_STAR => self.star = v,
+            MSR_LSTAR => self.lstar = v,
+            MSR_SFMASK => self.sfmask = v,
+            MSR_FS_BASE => self.fs_base = v,
+            MSR_GS_BASE => self.gs_base = v,
+            MSR_KGS_BASE => self.kgs_base = v,
+            _ => return Err(GP0),
+        }
+        self.flush_tlb();
+        Ok(())
+    }
+
+    fn rdmsr(&self, msr: u32) -> R<u64> {
+        Ok(match msr {
+            MSR_EFER => self.efer,
+            MSR_STAR => self.star,
+            MSR_LSTAR => self.lstar,
+            MSR_SFMASK => self.sfmask,
+            MSR_FS_BASE => self.fs_base,
+            MSR_GS_BASE => self.gs_base,
+            MSR_KGS_BASE => self.kgs_base,
+            _ => return Err(GP0),
+        })
+    }
+
+    fn set_cpl(&mut self, cpl: u64) {
+        self.cpl = cpl;
+    }
+
+    fn syscall(&mut self) -> R<()> {
+        if self.efer & EFER_SCE == 0 {
+            return Err(Exception::InvalidOpcode { rip: self.rip, opcode: 0x0f05 });
+        }
+        self.regs[1] = self.rip;
+        self.regs[11] = self.rflags;
+        self.rflags &= !self.sfmask;
+        self.rflags |= 2;
+        self.cs = ((self.star >> 32) & 0xfffc) as u16;
+        self.ss = self.cs + 8;
+        self.set_cpl(0);
+        self.rip = self.lstar;
+        Ok(())
+    }
+
+    fn sysret(&mut self) {
+        self.rip = self.regs[1];
+        self.rflags = (self.regs[11] & 0x3f_7fd5) | 2;
+        let base = ((self.star >> 48) & 0xffff) as u16;
+        self.cs = (base + 16) | 3;
+        self.ss = (base + 8) | 3;
+        self.set_cpl(3);
+    }
+
+    fn iret(&mut self, mem: &mut Memory) -> R<()> {
+        let rip = self.pop(mem)?;
+        let cs = self.pop(mem)?;
+        let fl = self.pop(mem)?;
+        let sp = self.pop(mem)?;
+        let ss = self.pop(mem)?;
+        self.rip = rip;
+        self.cs = cs as u16;
+        self.ss = ss as u16;
+        self.rflags = (fl & 0x3f_7fd5) | 2;
+        self.regs[4] = sp;
+        self.set_cpl(cs & 3);
+        Ok(())
+    }
+
+    fn software_interrupt(&mut self, mem: &mut Memory, v: u8) -> R<()> {
+        let gate = self.gate(mem, v)?;
+        let dpl = (gate.attr >> 5) & 3;
+        if (dpl as u64) < self.cpl {
+            return Err(Exception::GeneralProtection { code: v as u32 * 8 + 2 });
+        }
+        self.deliver(mem, gate, None)
+    }
+
+    /// Read with supervisor rights: the CPU's own accesses to the IDT, GDT
+    /// and TSS are allowed whatever the current privilege level.
+    fn sys_read(&mut self, mem: &mut Memory, va: u64) -> R<u64> {
+        let cpl = self.cpl;
+        self.cpl = 0;
+        let r = self.vread(mem, va, 8, Acc::Read);
+        self.cpl = cpl;
+        r
+    }
+
+    fn gate(&mut self, mem: &mut Memory, v: u8) -> R<Gate> {
+        let ext = v as u32 * 8 + 2;
+        if (v as u64) * 16 + 15 > self.idt.1 as u64 {
+            return Err(Exception::GeneralProtection { code: ext });
+        }
+        let a = self.idt.0 + v as u64 * 16;
+        let lo = self.sys_read(mem, a)?;
+        let hi = self.sys_read(mem, a + 8)?;
+        let attr = ((lo >> 40) & 0xff) as u8;
+        if attr & 0x80 == 0 {
+            return Err(Exception::GeneralProtection { code: ext });
+        }
+        Ok(Gate {
+            target: (lo & 0xffff) | ((lo >> 32) & 0xffff_0000) | ((hi & 0xffff_ffff) << 32),
+            sel: ((lo >> 16) & 0xffff) as u16,
+            ist: (lo >> 32) as u8 & 7,
+            attr,
+        })
+    }
+
+    /// Deliver a hardware interrupt or an exception to the guest.
+    pub fn interrupt(&mut self, mem: &mut Memory, v: u8, code: Option<u32>) -> R<()> {
+        self.idle = false;
+        let gate = self.gate(mem, v)?;
+        self.deliver(mem, gate, code)
+    }
+
+    fn deliver(&mut self, mem: &mut Memory, g: Gate, code: Option<u32>) -> R<()> {
+        let new_cpl = (g.sel & 3) as u64;
+        let (old_ss, old_sp, old_fl, old_cs, old_ip) = (self.ss, self.regs[4], self.rflags, self.cs, self.rip);
+        let mut sp = old_sp;
+        if g.ist != 0 {
+            sp = self.sys_read(mem, self.tr_base + 0x24 + 8 * (g.ist as u64 - 1))?;
+        } else if new_cpl < self.cpl {
+            sp = self.sys_read(mem, self.tr_base + 4)?;
+        }
+        sp &= !15;
+        // switch privilege before pushing (the new stack is a kernel stack)
+        let saved_cpl = self.cpl;
+        self.set_cpl(new_cpl);
+        let mut frame = vec![old_ss as u64, old_sp, old_fl, old_cs as u64, old_ip];
+        if let Some(c) = code {
+            frame.push(c as u64);
+        }
+        let mut p = sp;
+        for v in &frame {
+            p = p.wrapping_sub(8);
+            if let Err(e) = self.vwrite(mem, p, 8, *v) {
+                self.set_cpl(saved_cpl);
+                return Err(e);
+            }
+        }
+        self.regs[4] = p;
+        self.cs = g.sel;
+        if new_cpl < saved_cpl {
+            self.ss = 0;
+        }
+        self.rip = g.target;
+        if g.attr & 0xf == 0xe {
+            self.rflags &= !IF;
+        }
+        self.rflags &= !(1 << 8); // TF
+        Ok(())
+    }
+
+    fn string_op(&mut self, mem: &mut Memory, op: u8, osz: u8, rep: bool) -> R<()> {
+        let size = if op & 1 == 0 { 1 } else { osz };
+        let step = if self.rflags & DF != 0 { (size as u64).wrapping_neg() } else { size as u64 };
+        loop {
+            if rep && self.regs[1] == 0 {
+                break;
+            }
+            if op & 0xfe == 0xa4 {
+                let v = self.vread(mem, self.regs[6].wrapping_add(self.seg), size, Acc::Read)?;
+                self.vwrite(mem, self.regs[7], size, v)?;
+                self.regs[6] = self.regs[6].wrapping_add(step);
+            } else {
+                let v = self.regs[0] & mask(size);
+                self.vwrite(mem, self.regs[7], size, v)?;
+            }
+            self.regs[7] = self.regs[7].wrapping_add(step);
+            if !rep {
+                break;
+            }
+            self.regs[1] -= 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gate {
+    target: u64,
+    sel: u16,
+    ist: u8,
+    attr: u8,
 }

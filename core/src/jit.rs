@@ -11,23 +11,32 @@
 //!   loops never leave WebAssembly (up to `budget` iterations per call).
 //! * Arithmetic flags are computed lazily: the last flag-setting operation is
 //!   remembered and flags are only built when something reads them.
-//! * Every memory access is bounds-checked. A store to a page holding
-//!   translated code exits first, so the interpreter performs it and the
-//!   translation cache is flushed (self-modifying code stays correct).
+//! * Every memory access goes through the CPU's software TLB, so paging and
+//!   page protection apply exactly as in the interpreter. A TLB miss, an
+//!   access that crosses a page, or a store to a page holding translated
+//!   code exits to the interpreter first (which walks the page tables, raises
+//!   page faults, or flushes the translation cache for self-modifying code).
+//! * Blocks never cross a virtual page, and loops stop after `budget` guest
+//!   instructions so timer interrupts arrive on time.
 //!
 //! Return value: 0 = block finished (rip updated), 1 = the interpreter must
-//! execute the instruction at rip (fault or write to code).
+//! execute the instruction at rip (fault or write to code), 2 = the budget
+//! is smaller than the block, nothing was run.
 
-use crate::cpu::{CF, OFF_ICOUNT, OFF_RFLAGS, OFF_RIP, OF, PF, SF, ZF};
+use crate::cpu::{CF, OFF_CPL, OFF_ICOUNT, OFF_RFLAGS, OFF_RIP, OF, PF, SF, TLB_PHYS, TLB_SIZE, TLB_W, ZF};
 use crate::memory::Memory;
 
 /// Where things live in the linear memory the generated code will use.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
+    /// address of the `Cpu` struct
     pub cpu: u32,
+    /// address of guest physical address 0
     pub ram: u32,
-    pub ram_size: u64,
+    /// address of the code-page table (one byte per 4 KB page)
     pub pages: u32,
+    /// address of the `Tlb`
+    pub tlb: u32,
 }
 
 pub const MAX_INSNS: usize = 48;
@@ -66,18 +75,26 @@ struct Dec<'a> {
     mem: &'a Memory,
     pc: u64,
     rex: u8,
+    /// virtual start of the code page and its physical address
+    page_va: u64,
+    page_pa: u64,
 }
 
 impl Dec<'_> {
-    fn u8(&mut self) -> Option<u8> {
-        let v = self.mem.read(self.pc, 1).ok()? as u8;
-        self.pc += 1;
+    fn read(&mut self, n: u64) -> Option<u64> {
+        let off = self.pc.wrapping_sub(self.page_va);
+        if off + n > 4096 {
+            return None; // blocks never cross a page
+        }
+        let v = self.mem.read(self.page_pa + off, n as u8).ok()?;
+        self.pc += n;
         Some(v)
     }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.read(1)? as u8)
+    }
     fn i32(&mut self) -> Option<i64> {
-        let v = self.mem.read(self.pc, 4).ok()? as u32 as i32 as i64;
-        self.pc += 4;
-        Some(v)
+        Some(self.read(4)? as u32 as i32 as i64)
     }
     fn i8(&mut self) -> Option<i64> {
         Some(self.u8()? as i8 as i64)
@@ -164,9 +181,7 @@ impl Dec<'_> {
             0xb8..=0xbf => {
                 let reg = (op & 7) | ((self.rex & 1) << 3);
                 let v = if sz == 8 {
-                    let v = self.mem.read(self.pc, 8).ok()?;
-                    self.pc += 8;
-                    v
+                    self.read(8)?
                 } else {
                     self.i32()? as u64
                 };
@@ -240,7 +255,7 @@ impl Dec<'_> {
 
 // ------------------------------------------------------------------ emit
 
-// local indexes: 0 = budget (i32 param), then 28 i64, then 4 i32
+// local indexes: 0 = budget (i32 param), then 30 i64 (1..=30), then 4 i32
 const fn reg_local(n: u8) -> u32 {
     1 + n as u32
 }
@@ -255,8 +270,12 @@ const FRIP: u32 = 24;
 const FIC: u32 = 25;
 const RIPO: u32 = 26;
 const ICADD: u32 = 27;
-const C: u32 = 29; // i32
-const STATUS: u32 = 30; // i32
+const T3: u32 = 28;
+const U: u32 = 29; // 1 if running at CPL 3
+const LIM: u32 = 30; // loop passes allowed by the budget
+const C: u32 = 31; // i32
+const STATUS: u32 = 32; // i32
+const A32: u32 = 33; // i32: TLB slot offset
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -408,22 +427,8 @@ impl Em {
         }
     }
 
-    /// EA -> T1, then exit to the interpreter if out of range or (for
-    /// stores) if the page holds translated code.
-    fn check(&mut self, a: Addr, size: u8, store: bool, fault: u32, rip: u64, idx: u64) {
-        self.ea(a);
-        self.set(T1);
-        let lim = self.lay.ram_size - size as u64;
-        self.get(T1).c64(lim).op(GTU);
-        if store {
-            for extra in [0u64, size as u64 - 1] {
-                let pages = self.lay.pages as i32;
-                self.c32(pages);
-                self.get(T1).c64(extra).op(ADD).c64(12).op(SHRU).op(WRAP).op(0x6a); // i32.add
-                self.mem(0x2d, 0, 0); // i32.load8_u
-                self.op(0x72); // i32.or
-            }
-        }
+    /// Leave to the interpreter if the i32 on the stack is non-zero.
+    fn exit_if(&mut self, fault: u32, rip: u64, idx: u64) {
         self.open(0x04); // if
         let saved = self.rec;
         self.flush();
@@ -431,6 +436,30 @@ impl Em {
         self.c64(rip).set(FRIP).c64(idx).set(FIC);
         self.br(fault);
         self.end();
+    }
+
+    /// Translate the operand's virtual address through the TLB into a
+    /// physical address in T1, or leave to the interpreter.
+    fn check(&mut self, a: Addr, size: u8, store: bool, fault: u32, rip: u64, idx: u64) {
+        let tlb = self.lay.tlb;
+        self.ea(a);
+        self.set(T1);
+        // crosses a page?
+        self.get(T1).c64(0xfff).op(AND).c64(4096 - size as u64).op(GTU);
+        // TLB key and slot
+        self.get(T1).c64(12).op(SHRU).c64(1).op(SHL).get(U).op(OR).c64(1).op(ADD).set(T3);
+        self.get(T1).c64(12).op(SHRU).c64(TLB_SIZE as u64 - 1).op(AND).op(WRAP).c32(8).op(0x6c).set(A32);
+        self.get(A32).mem(0x29, 3, tlb + if store { TLB_W } else { 0 }).get(T3).op(0x52); // tag != key
+        self.op(0x72); // i32.or
+        self.exit_if(fault, rip, idx);
+        // physical address
+        self.get(A32).mem(0x29, 3, tlb + TLB_PHYS).get(T1).c64(0xfff).op(AND).op(OR).set(T1);
+        if store {
+            // translated code on this page? let the interpreter do the store
+            let pages = self.lay.pages as i32;
+            self.c32(pages).get(T1).c64(12).op(SHRU).op(WRAP).op(0x6a).mem(0x2d, 0, 0);
+            self.exit_if(fault, rip, idx);
+        }
     }
 
     fn load(&mut self, size: u8) {
@@ -590,14 +619,17 @@ fn touches_memory(i: &Ins) -> bool {
     }
 }
 
-/// Translate the block at `rip`. Returns a complete WebAssembly module, or
-/// None if the first instruction is not supported.
-pub fn translate(mem: &mut Memory, rip: u64, lay: Layout) -> Option<Vec<u8>> {
+/// Translate the block at virtual address `rip`, whose code page is at
+/// physical address `code_pa` (the page containing rip). Returns a complete
+/// WebAssembly module, or None if the first instruction is not supported.
+pub fn translate(mem: &mut Memory, rip: u64, code_pa: u64, lay: Layout) -> Option<Vec<u8>> {
+    let page_va = rip & !0xfff;
+    let page_pa = code_pa & !0xfff;
     // ---- decode
     let mut list: Vec<(u64, Ins, u64)> = Vec::new();
     let mut pc = rip;
     while list.len() < MAX_INSNS {
-        let mut d = Dec { mem, pc, rex: 0 };
+        let mut d = Dec { mem, pc, rex: 0, page_va, page_pa };
         let Some(ins) = d.insn() else { break };
         list.push((pc, ins, d.pc));
         pc = d.pc;
@@ -836,6 +868,10 @@ pub fn translate(mem: &mut Memory, rip: u64, lay: Layout) -> Option<Vec<u8>> {
     let body_main = std::mem::take(&mut e.b);
     let cpu = lay.cpu;
     let mut out = Em { b: Vec::new(), depth: 0, rec: None, used: 0, written: 0, lay };
+    // not enough budget for one pass: return 2 so the interpreter runs up to
+    // the next event exactly (interrupts then land on the same instruction)
+    out.get(0).c32(n as i32).op(0x49); // i32.lt_u
+    out.open(0x04).c32(2).op(0x0f).end(); // if { return 2 }
     // prologue
     for r in 0..16u8 {
         if e.used & (1 << r) != 0 {
@@ -843,6 +879,8 @@ pub fn translate(mem: &mut Memory, rip: u64, lay: Layout) -> Option<Vec<u8>> {
         }
     }
     out.c32(cpu as i32).mem(0x29, 3, OFF_RFLAGS).set(FL);
+    out.c32(cpu as i32).mem(0x29, 3, OFF_CPL).c64(3).op(EQ).op(EXTU).set(U);
+    out.get(0).c32(n as i32).op(0x6e).op(EXTU).set(LIM); // budget / n (i32.div_u)
     out.b.extend_from_slice(&body_main);
     for r in 0..16u8 {
         if e.written & (1 << r) != 0 {
@@ -855,7 +893,7 @@ pub fn translate(mem: &mut Memory, rip: u64, lay: Layout) -> Option<Vec<u8>> {
     out.get(STATUS);
     out.op(0x0b); // end of function
 
-    mem.mark_code(rip, (end_pc - rip) as usize);
+    mem.mark_code(page_pa + (rip - page_va), (end_pc - rip) as usize);
     Some(module(&out.b))
 }
 
@@ -871,7 +909,7 @@ fn emit_exit_branch(e: &mut Em, looping: bool, back: bool, skip_flush: bool, top
         if !skip_flush {
             e.flush();
         }
-        e.get(IT).get(0).op(EXTU).op(LTU).br_if(top);
+        e.get(IT).get(LIM).op(LTU).br_if(top);
         e.rec = saved;
         e.c64(start).set(RIPO);
     } else {
@@ -903,7 +941,7 @@ fn module(body: &[u8]) -> Vec<u8> {
     sec(3, &[1, 0], &mut m);
     sec(7, &[1, 1, b'b', 0, 0], &mut m);
     let mut f = Vec::new();
-    f.extend_from_slice(&[2, 27, 0x7e, 4, 0x7f]); // 27 x i64, 4 x i32 locals
+    f.extend_from_slice(&[2, 30, 0x7e, 4, 0x7f]); // 30 x i64, 4 x i32 locals
     f.extend_from_slice(body);
     let mut code = vec![1];
     leb_u(&mut code, f.len() as u64);

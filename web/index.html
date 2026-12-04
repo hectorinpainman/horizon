@@ -43,6 +43,8 @@ select{font-size:16px}
 button.go{background:var(--ink);color:var(--panel);border-color:var(--ink)}
 button:disabled{opacity:.45;cursor:default}
 button:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+#fb{display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
+#fb[hidden]{display:none}
 pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .st{margin-top:10px;color:var(--soft)}
 .flags span{display:inline-block;min-width:34px;text-align:center;border:1px solid var(--line);border-radius:5px;margin:6px 4px 0 0;padding:1px 4px;color:var(--soft)}
@@ -52,7 +54,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
   <div class="head">
     <div>
       <h1>HORIZON</h1>
-      <p>Browser-native x86-64 computer. Real 64-bit machine code, run by a Rust core in WebAssembly. Hot code is translated into native WebAssembly blocks on the fly (Milestone 2).</p>
+      <p>Browser-native x86-64 computer. A virtual x86-64 computer in your browser: a Rust core in WebAssembly with paging, interrupts, devices and a JIT. Boot the test OS from its virtual disk, or run single programs.</p>
     </div>
     <div class="mono" id="build">core: loading…</div>
   </div>
@@ -64,9 +66,10 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       </div>
       <div class="ctl">
         <select id="prog" aria-label="Program">
+          <option value="os" selected>HORIZON OS: boot from disk</option>
           <option value="fib">fib: Fibonacci 0–90</option>
           <option value="primes">primes: sieve to 1,000,000</option>
-          <option value="bench" selected>bench: 200M-instruction hot loop</option>
+          <option value="bench">bench: 200M-instruction hot loop</option>
           <option value="smc">smc: self-modifying code</option>
         </select>
         <select id="mode" aria-label="Execution mode">
@@ -83,7 +86,8 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       <p class="st mono" id="jitStats"></p>
     </div>
     <div class="pan">
-      <h2 style="font-size:20px;margin-bottom:10px">Console (port 0xE9)</h2>
+      <h2 style="font-size:20px;margin-bottom:10px">Screen and console</h2>
+      <canvas id="fb" width="320" height="200" hidden></canvas>
       <pre class="mono" id="out"></pre>
     </div>
   </div>
@@ -132,13 +136,20 @@ async function start() {
 async function loadProgram() {
   if (!ex) return;
   const name = $('prog').value;
-  const bin = new Uint8Array(await (await fetch('programs/' + name + '.bin')).arrayBuffer());
-  m = new Machine(ex, { ram: RAM, jit: $('mode').value === 'jit' });
-  m.load(bin);
+  m = new Machine(ex, { ram: name === 'os' ? 16 << 20 : RAM, jit: $('mode').value === 'jit' });
+  let bin;
+  if (name === 'os') {
+    bin = new Uint8Array(await (await fetch('os/disk.img')).arrayBuffer());
+    m.boot(bin);
+  } else {
+    bin = new Uint8Array(await (await fetch('programs/' + name + '.bin')).arrayBuffer());
+    m.load(bin);
+  }
+  $('fb').hidden = true;
   $('out').textContent = '';
   prev = []; render(); $('mips').textContent = '0.0'; $('jitStats').textContent = '';
   $('step').disabled = false;
-  $('status').textContent = 'Loaded ' + name + '.bin (' + bin.length + ' bytes) at 0x1000.';
+  $('status').textContent = name === 'os' ? 'Disk inserted (' + bin.length + ' bytes). Press Run to boot.' : 'Loaded ' + name + '.bin (' + bin.length + ' bytes) at 0x1000.';
 }
 function render() {
   const regs = m.regs();
@@ -150,11 +161,31 @@ function render() {
   $('icount').textContent = Number(m.icount()).toLocaleString();
   m.drain();
   if ($('out').textContent !== m.output) { $('out').textContent = m.output; $('out').scrollTop = $('out').scrollHeight; }
+  drawScreen();
   if (m.jit) {
     const s = m.stats;
     $('jitStats').textContent = s.blocks + ' blocks translated · ' + s.calls.toLocaleString() + ' block runs · ' + s.compileMs.toFixed(1) + ' ms compiling' + (s.flushes ? ' · ' + s.flushes + ' code rewrites' : '');
   }
 }
+let img = null;
+function drawScreen() {
+  const fb = m.framebuffer();
+  const c = $('fb');
+  if (!fb) return;
+  if (c.hidden) c.hidden = false;
+  if (c.width !== fb.w || c.height !== fb.h) { c.width = fb.w; c.height = fb.h; img = null; }
+  const ctx = c.getContext('2d');
+  if (!img) img = ctx.createImageData(fb.w, fb.h);
+  const src = fb.pixels, dst = img.data;
+  for (let i = 0; i < dst.length; i += 4) { dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+}
+addEventListener('keydown', e => {
+  if (!m || !running || e.target.closest('select,button')) return;
+  const special = { Enter: 13, Backspace: 8, Escape: 27, Tab: 9 };
+  const code = e.key.length === 1 ? e.key.charCodeAt(0) : special[e.key];
+  if (code !== undefined && code < 256) { m.key(code); e.preventDefault(); }
+});
 function finish(st) {
   running = false;
   $('stop').disabled = true; $('run').disabled = false; $('step').disabled = st !== 0;
@@ -175,17 +206,18 @@ $('run').onclick = async () => {
     if (!running) { render(); finish(m.status()); return; }
     const st = m.run(12);
     const now = performance.now();
-    if (now - lastShow > 250 || st !== 0) {
+    if (now - lastShow > 100 || st !== 0) {
       $('mips').textContent = (Number(m.icount() - c0) / ((now - t0) / 1000) / 1e6).toFixed(1);
       render(); lastShow = now;
     }
-    if (st !== 0) { finish(st); return; }
+    if (st === 6) $('status').textContent = 'Waiting for input (type on your keyboard).';
+    else if (st !== 0) { finish(st); return; }
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
 };
 $('stop').onclick = () => { running = false; };
-$('step').onclick = () => { const st = ex.hz_run(1); render(); if (st !== 0) finish(st); else $('status').textContent = 'Stepped one instruction.'; };
+$('step').onclick = () => { const st = ex.hz_run(1); render(); m.drain(); if (st !== 0) finish(st); else $('status').textContent = 'Stepped one instruction.'; };
 $('prog').onchange = $('mode').onchange = () => { running = false; $('run').textContent = 'Run'; loadProgram(); };
 
 /* ---------- capability report (Milestone 0) ---------- */
