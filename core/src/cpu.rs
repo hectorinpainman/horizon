@@ -204,6 +204,8 @@ pub struct Cpu {
     /// The last instruction may have made an interrupt deliverable (device
     /// write, or interrupts switched on): the run loop must stop and check.
     pub recheck: bool,
+    /// Last code page used by fetch: (virtual page | 1, physical page, map_gen, cpl).
+    fcache: (u64, u64, u64, u64),
 }
 
 pub const OFF_RIP: u32 = 128;
@@ -270,6 +272,7 @@ impl Cpu {
             rex: 0,
             seg: 0,
             recheck: false,
+            fcache: (0, 0, 0, 0),
         }
     }
 
@@ -289,7 +292,19 @@ impl Cpu {
     // ---------- fetch ----------
     #[inline]
     fn fetch(&mut self, mem: &mut Memory, size: u8) -> R<u64> {
-        let v = self.vread(mem, self.rip, size, Acc::Exec)?;
+        let off = self.rip & 0xfff;
+        let tag = (self.rip & !0xfff) | 1;
+        let v = if off + size as u64 <= 4096 && self.fcache.0 == tag && self.fcache.2 == self.map_gen && self.fcache.3 == self.cpl {
+            mem.read(self.fcache.1 + off, size)?
+        } else {
+            let pa = self.translate(mem, self.rip, Acc::Exec)?;
+            if off + size as u64 <= 4096 {
+                self.fcache = (tag, pa & !0xfff, self.map_gen, self.cpl);
+                mem.read(pa, size)?
+            } else {
+                self.vread(mem, self.rip, size, Acc::Exec)?
+            }
+        };
         self.rip = self.rip.wrapping_add(size as u64);
         Ok(v)
     }
