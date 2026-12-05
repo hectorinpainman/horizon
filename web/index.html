@@ -54,6 +54,10 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-o
 #fb{touch-action:none;display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
 #gpu{display:block;width:100%;aspect-ratio:8/5;background:#000;border-radius:8px;margin-bottom:10px}
 #fb[hidden],#gpu[hidden]{display:none}
+.screen.full{position:fixed;inset:0;z-index:50;background:#000;display:flex;align-items:center;justify-content:center}
+.screen.full #fb{aspect-ratio:auto;border-radius:0;margin:0}
+#exitFull{display:none;position:absolute;top:8px;right:8px;z-index:2;opacity:.6}
+.screen.full #exitFull{display:block}
 pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .st{margin-top:10px;color:var(--soft)}
 .file-btn{display:inline-flex;align-items:center;position:relative;font:600 15px Inter,sans-serif;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--bg);cursor:pointer}
@@ -103,6 +107,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
         <button class="go" id="run" disabled>Run</button>
         <button id="step" disabled>Step</button>
         <button id="stop" disabled>Stop</button>
+        <button id="full" title="Fill the whole screen">Fullscreen</button>
         <label class="file-btn">Open files<input type="file" id="exe" multiple></label>
         <label class="file-btn">Run a game folder<input type="file" id="folder" webkitdirectory multiple></label>
       </div>
@@ -117,6 +122,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       <h2 style="font-size:20px;margin-bottom:10px">Screen and console</h2>
       <div class="screen">
         <canvas id="fb" width="320" height="200" hidden></canvas>
+        <button id="exitFull" aria-label="Leave fullscreen">Exit fullscreen</button>
         <div id="dlg" class="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlgCap">
           <div class="dlgbox"><div class="dlgcap" id="dlgCap"></div><p id="dlgText"></p><div class="dlgbtns" id="dlgBtns"></div></div>
         </div>
@@ -253,7 +259,7 @@ function drawScreen() {
   const c = $('fb');
   if (!fb) return;
   if (c.hidden) c.hidden = false;
-  if (c.width !== fb.w || c.height !== fb.h) { c.width = fb.w; c.height = fb.h; img = null; }
+  if (c.width !== fb.w || c.height !== fb.h) { c.width = fb.w; c.height = fb.h; img = null; fitScreen(); }
   const ctx = c.getContext('2d');
   if (!img) img = ctx.createImageData(fb.w, fb.h);
   const src = fb.pixels, dst = img.data;
@@ -262,6 +268,27 @@ function drawScreen() {
 }
 /* ---- Windows programs: mouse/touch on the desktop, keyboard, message boxes */
 const isWin = () => m && $('prog').value.startsWith('win');
+// Fullscreen: the browser's own where it exists (iPad, desktop), otherwise
+// the screen fills the window; the picture keeps its shape.
+function fitScreen() {
+  const c = $('fb');
+  if (!$('fb').parentElement.classList.contains('full')) { c.style.width = c.style.height = ''; return; }
+  const s = Math.min(innerWidth / c.width, innerHeight / c.height);
+  c.style.width = c.width * s + 'px'; c.style.height = c.height * s + 'px';
+}
+function setFull(on) {
+  const el = $('fb').parentElement;
+  el.classList.toggle('full', on);
+  const fs = document.fullscreenElement || document.webkitFullscreenElement;
+  if (on && !fs) (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el)?.catch?.(() => {});
+  if (!on && fs) (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+  fitScreen();
+}
+$('full').onclick = () => setFull(true);
+$('exitFull').onclick = () => setFull(false);
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange'])
+  document.addEventListener(ev, () => { if (!(document.fullscreenElement || document.webkitFullscreenElement)) setFull(false); else fitScreen(); });
+addEventListener('resize', fitScreen);
 let ptrButtons = 0;
 function desk(e) {
   const c = $('fb'), r = c.getBoundingClientRect();
