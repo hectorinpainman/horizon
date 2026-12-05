@@ -10,7 +10,8 @@ $ZIG cc -target x86_64-windows-gnu -O2 -shared -nostdlib -ffreestanding -fno-bui
 rm -f runtime/hzrt.lib runtime/hzrt.pdb
 # a program with its own DLL and a data file, as it would come in a folder
 $ZIG cc -target x86_64-windows-gnu -O2 -shared tests/game/engine.c -o tests/game/engine.dll -Wl,--out-implib,tests/game/engine.lib
-$ZIG cc -target x86_64-windows-gnu -O2 tests/game/game.c -o tests/game/game.exe tests/game/engine.lib
+$ZIG cc -target x86_64-windows-gnu -O2 tests/game/game.c -o tests/game/game.exe tests/game/engine.lib -lshell32
+$ZIG cc -target x86_64-windows-gnu -O2 -shared tests/game/bonus.c -o tests/game/bonus.dll
 rm -f tests/game/*.pdb tests/game/*.lib
 for t in tests/*.c; do
     [ -e "$t" ] || continue

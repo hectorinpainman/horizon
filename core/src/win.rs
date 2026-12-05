@@ -113,9 +113,21 @@ pub struct WinProcess {
     files: Vec<Option<VFile>>,
     /// Files the program can open (name -> contents). Written files appear here.
     pub vfs: HashMap<String, Vec<u8>>,
+    pub exe_path: String,
+    /// Current directory (absolute, lower case, '/'), the program's folder
+    /// at start: C:/Games/<program>.
+    pub cwd: String,
+    /// Directories that exist besides those holding files (the "husk"
+    /// Windows tree and ones the program made).
+    pub dirs: std::collections::BTreeSet<String>,
+    stub_used: usize,
+    rt_exports: HashMap<String, u64>,
+    /// DLLs loaded while running whose DllMain the runtime still has to call.
+    pending_inits: Vec<(u64, u64)>,
     /// DLLs of the program itself: exports by lower-case name; DllMains.
     dlls: HashMap<String, HashMap<String, u64>>,
     dll_inits: Vec<(u64, u64)>,
+    dll_base: HashMap<String, u64>,
     /// Extra virtual time from Sleep, in nanoseconds.
     sleep_ns: u64,
     /// Level 2: windows and GDI.
@@ -512,7 +524,9 @@ impl WinProcess {
                 } else {
                     String::from_utf8_lossy(&self.cstr(mem, base + (e & 0x7fff_ffff) + 2, 256).ok_or("bad import name")?).into_owned()
                 };
-                let target = if ok_dll { rt.get(&fname).copied() } else { own.as_ref().and_then(|e| e.get(&fname).copied()) };
+                // the runtime also answers single functions of other system
+                // DLLs it implements (e.g. SHELL32!SHGetFolderPathA)
+                let target = if ok_dll { rt.get(&fname).copied() } else { own.as_ref().map_or_else(|| rt.get(&fname).copied(), |e| e.get(&fname).copied()) };
                 let addr = match target {
                     Some(a) => a,
                     None => {
@@ -545,11 +559,14 @@ impl WinProcess {
         if let Some(e) = self.dlls.get(&key) {
             return Ok(Some(e.clone()));
         }
-        let Some(name) = self.vfs.keys().find(|k| *k == &key || k.rsplit('/').next() == Some(key.as_str())).cloned() else { return Ok(None) };
+        let key = key.rsplit(['/', '\\']).next().unwrap_or(&key).to_string();
+        let near = format!("{}/{}", self.cwd, key);
+        let Some(name) = self.vfs.contains_key(&near).then_some(near).or_else(|| self.vfs.keys().find(|k| k.rsplit('/').next() == Some(key.as_str())).cloned()) else { return Ok(None) };
         let data = self.vfs[&name].clone();
         let pe = Pe::parse(&data).map_err(|e| format!("{dll}: {e}"))?;
         let base = self.load_image(cpu, mem, &pe).map_err(|e| format!("{dll}: {e}"))?;
         self.dlls.insert(key.clone(), HashMap::new()); // guards against import cycles
+        self.dll_base.insert(key.clone(), base);
         self.imports(cpu, mem, base, &pe, rt, stub_code)?;
         let ex = self.exports(mem, base, &pe);
         self.dlls.insert(key, ex.clone());
@@ -587,9 +604,16 @@ impl WinProcess {
             exit_code: None,
             error: None,
             files: vec![None, None, None],
-            vfs: files.into_iter().map(|(k, v)| (norm_path(&k), v)).collect(),
+            vfs: HashMap::new(),
+            cwd: String::new(),
+            dirs: Default::default(),
+            stub_used: 0,
+            rt_exports: HashMap::new(),
+            pending_inits: Vec::new(),
             dlls: HashMap::new(),
             dll_inits: Vec::new(),
+            dll_base: HashMap::new(),
+            exe_path: String::new(),
             sleep_ns: 0,
             gui: crate::gui::Gui::default(),
             realtime: false,
@@ -605,6 +629,23 @@ impl WinProcess {
             pads: [Pad::default(); 4],
             audio: Default::default(),
         };
+        // file system: the program's folder at C:/Games/<name>, a husk of
+        // the usual Windows directories and files around it
+        let exe_name = cmdline.split_whitespace().next().unwrap_or("program.exe").trim_matches('"').rsplit(['/', '\\']).next().unwrap_or("program.exe").to_string();
+        let stem = exe_name.rsplit_once('.').map_or(exe_name.as_str(), |(a, _)| a).to_string();
+        p.cwd = format!("c:/games/{}", stem.to_ascii_lowercase());
+        for d in HUSK_DIRS {
+            p.mkdirs(d);
+        }
+        p.mkdirs(&p.cwd.clone());
+        for (name, data) in HUSK_FILES {
+            p.vfs.insert(name.to_string(), data.as_bytes().to_vec());
+        }
+        for (k, v) in files {
+            let path = p.resolve(&k);
+            p.vfs.insert(path, v);
+        }
+        p.exe_path = format!("{}/{}", p.cwd, exe_name.to_ascii_lowercase());
         cpu.reset(0, 0);
         let pml4 = p.frame(mem)?;
         cpu.cr3 = pml4;
@@ -623,6 +664,8 @@ impl WinProcess {
             return Err("too many unsupported imports".into());
         }
         p.write(mem, STUBS + 0x1000, &stubs);
+        p.stub_used = stubs.len();
+        p.rt_exports = rt.clone();
 
         // stack, TEB, PEB, command line
         p.map(cpu, mem, STACK_TOP - STACK_SIZE, STACK_SIZE)?;
@@ -894,7 +937,7 @@ impl WinProcess {
             }
             HC_FOPEN => {
                 let Some(name) = self.cstr(mem, a, 1024) else { return self.ret(cpu, u64::MAX) };
-                let name = norm_path(&String::from_utf8_lossy(&name));
+                let name = self.resolve(&String::from_utf8_lossy(&name));
                 let write = b & 1 != 0;
                 let data = match (self.vfs.get(&name), write) {
                     (_, true) if b & 2 != 0 => Some(self.vfs.get(&name).cloned().unwrap_or_default()), // append
@@ -950,6 +993,7 @@ impl WinProcess {
             },
             HC_FSIZE => self.files.get(a as usize).and_then(|f| f.as_ref()).map_or(u64::MAX, |f| f.data.len() as u64),
             HC_CMDLINE => ARGS,
+            100..=110 => return self.fs_call(n, [a, b, c, d], cpu, mem),
             HC_MATH => {
                 let (x, y) = (f64::from_bits(b), f64::from_bits(c));
                 let v = match a {
@@ -1002,6 +1046,186 @@ impl WinProcess {
                 let r = self.gui_call(&mut gui, n, [a, b, c, d], cpu, mem, out);
                 self.gui = gui;
                 r
+            }
+            _ => u64::MAX,
+        };
+        self.ret(cpu, r)
+    }
+
+    /// A Windows path as an absolute key: "c:/dir/file", lower case.
+    pub fn resolve(&self, p: &str) -> String {
+        let p = p.replace('\\', "/");
+        let abs = if p.len() >= 2 && p.as_bytes()[1] == b':' {
+            p.clone()
+        } else if p.starts_with('/') {
+            format!("c:{p}")
+        } else {
+            format!("{}/{p}", self.cwd)
+        };
+        let (drive, rest) = abs.split_at(2);
+        format!("{}/{}", drive.to_ascii_lowercase(), norm_path(rest)).trim_end_matches('/').to_string()
+    }
+
+    fn mkdirs(&mut self, d: &str) {
+        let mut cur = String::new();
+        for seg in d.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            self.dirs.insert(cur.clone());
+        }
+    }
+
+    fn is_dir(&self, p: &str) -> bool {
+        p.len() <= 2 || self.dirs.contains(p) || {
+            let pre = format!("{p}/");
+            self.vfs.keys().any(|k| k.starts_with(&pre))
+        }
+    }
+
+    /// Children of a directory: (name, is directory, size).
+    fn list(&self, dir: &str) -> Vec<(String, bool, u64)> {
+        let pre = format!("{dir}/");
+        let mut out: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+        for (k, v) in &self.vfs {
+            if let Some(rest) = k.strip_prefix(&pre) {
+                match rest.split_once('/') {
+                    Some((d, _)) => out.insert(d.to_string(), (true, 0)),
+                    None => out.insert(rest.to_string(), (false, v.len() as u64)),
+                };
+            }
+        }
+        for d in &self.dirs {
+            if let Some(rest) = d.strip_prefix(&pre) {
+                out.insert(rest.split('/').next().unwrap().to_string(), (true, 0));
+            }
+        }
+        out.into_iter().map(|(n, (d, s))| (n, d, s)).collect()
+    }
+
+    fn path_arg(&self, mem: &Memory, a: u64) -> Option<String> {
+        self.cstr(mem, a, 1024).map(|b| self.resolve(&String::from_utf8_lossy(&b)))
+    }
+
+    /// File system and module calls (100..=110).
+    fn fs_call(&mut self, n: u64, a: [u64; 4], cpu: &mut Cpu, mem: &mut Memory) -> bool {
+        let win = |p: &str| {
+            let mut w = p.replace('/', "\\");
+            if let Some(r) = w.get_mut(0..1) {
+                r.make_ascii_uppercase();
+            }
+            w
+        };
+        let put = |me: &mut Self, mem: &mut Memory, buf: u64, size: u64, s: &str| -> u64 {
+            let mut b = s.as_bytes().to_vec();
+            if (b.len() as u64) < size {
+                b.push(0);
+                me.write(mem, buf, &b);
+                s.len() as u64
+            } else {
+                s.len() as u64 + 1 // needed size
+            }
+        };
+        let r: u64 = match n {
+            100 => match self.path_arg(mem, a[0]) {
+                // attributes: 0x10 directory, 0x80 normal, u32::MAX missing
+                Some(p) if self.vfs.contains_key(&p) => 0x80,
+                Some(p) if self.is_dir(&p) => 0x10,
+                _ => u32::MAX as u64,
+            },
+            101 => match self.path_arg(mem, a[0]) {
+                Some(p) if !self.is_dir(&p) && !self.vfs.contains_key(&p) => {
+                    self.mkdirs(&p);
+                    1
+                }
+                _ => 0,
+            },
+            102 => match self.path_arg(mem, a[0]) {
+                // delete a file (a[1] = 0) or an empty directory (1)
+                Some(p) if a[1] == 0 => self.vfs.remove(&p).is_some() as u64,
+                Some(p) if self.list(&p).is_empty() => self.dirs.remove(&p) as u64,
+                _ => 0,
+            },
+            103 => {
+                // find(pattern, index, out): out = attr u32, size u64, name[260]
+                let Some(p) = self.path_arg(mem, a[0]) else { return self.ret(cpu, 0) };
+                let (dir, pat) = p.rsplit_once('/').unwrap_or(("c:", &p));
+                let hits: Vec<_> = self.list(dir).into_iter().filter(|(nm, ..)| wild(pat, nm)).collect();
+                match hits.get(a[1] as usize) {
+                    Some((nm, d, size)) => {
+                        let mut o = (if *d { 0x10u32 } else { 0x80 }).to_le_bytes().to_vec();
+                        o.extend(size.to_le_bytes());
+                        let mut nb = nm.as_bytes().to_vec();
+                        nb.truncate(259);
+                        nb.push(0);
+                        o.extend(nb);
+                        self.write(mem, a[2], &o);
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            104 => {
+                let c = win(&self.cwd);
+                put(self, mem, a[0], a[1], &c)
+            }
+            105 => match self.path_arg(mem, a[0]) {
+                Some(p) if self.is_dir(&p) => {
+                    self.cwd = p;
+                    1
+                }
+                _ => 0,
+            },
+            106 => {
+                let c = win(&self.exe_path);
+                put(self, mem, a[0], a[1], &c)
+            }
+            107 => {
+                // LoadLibrary of one of the program's DLLs (a[1] = 1: only if
+                // already loaded) -> base or 0
+                let Some(name) = self.cstr(mem, a[0], 512) else { return self.ret(cpu, 0) };
+                let name = String::from_utf8_lossy(&name).to_ascii_lowercase();
+                let mut key = name.rsplit(['/', '\\']).next().unwrap_or(&name).to_string();
+                if !key.contains('.') {
+                    key.push_str(".dll");
+                }
+                if a[1] != 0 && !self.dlls.contains_key(&key) {
+                    0
+                } else {
+                    let before = self.dll_inits.len();
+                    let rt = std::mem::take(&mut self.rt_exports);
+                    let mut stubs = Vec::new();
+                    let r = self.load_dll(cpu, mem, &key, &rt, &mut stubs);
+                    self.rt_exports = rt;
+                    if self.stub_used + stubs.len() <= (STUB_PAGES as usize - 1) * 4096 {
+                        self.write(mem, STUBS + 0x1000 + self.stub_used as u64, &stubs);
+                        self.stub_used += stubs.len();
+                    }
+                    let new: Vec<_> = self.dll_inits.drain(before..).collect();
+                    self.pending_inits.extend(new);
+                    match r {
+                        Ok(Some(_)) => self.dll_base.get(&key).copied().unwrap_or(0),
+                        _ => 0,
+                    }
+                }
+            }
+            108 => {
+                // GetProcAddress(base, name or ordinal)
+                let Some(ex) = self.dll_base.iter().find(|(_, b)| **b == a[0]).and_then(|(k, _)| self.dlls.get(k)) else { return self.ret(cpu, 0) };
+                let name = if a[1] < 0x10000 { format!("#{}", a[1]) } else { self.cstr(mem, a[1], 256).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() };
+                ex.get(&name).copied().unwrap_or(0)
+            }
+            109 => {
+                // next DllMain to call: entry, base written to a[0]
+                match self.pending_inits.first().copied() {
+                    Some((e, b)) => {
+                        self.pending_inits.remove(0);
+                        self.w64(mem, a[0], b);
+                        e
+                    }
+                    None => 0,
+                }
             }
             _ => u64::MAX,
         };
@@ -1519,3 +1743,45 @@ fn norm_path(p: &str) -> String {
     }
     parts.join("/").to_ascii_lowercase()
 }
+
+/// Windows wildcard match ('*' and '?'), case already folded.
+fn wild(pat: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    fn go(p: &[char], n: &[char]) -> bool {
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') => (0..=n.len()).any(|k| go(&p[1..], &n[k..])),
+            Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
+            Some(c) => n.first() == Some(c) && go(&p[1..], &n[1..]),
+        }
+    }
+    pat == "*.*" || go(&p, &n)
+}
+
+/// The usual Windows directories, present (and writable) for every program.
+const HUSK_DIRS: &[&str] = &[
+    "c:/windows/system32/drivers/etc",
+    "c:/windows/syswow64",
+    "c:/windows/fonts",
+    "c:/windows/temp",
+    "c:/program files/common files",
+    "c:/program files (x86)/common files",
+    "c:/programdata",
+    "c:/users/public/documents",
+    "c:/users/player/appdata/roaming",
+    "c:/users/player/appdata/locallow",
+    "c:/users/player/appdata/local/temp",
+    "c:/users/player/documents/my games",
+    "c:/users/player/saved games",
+    "c:/users/player/desktop",
+    "c:/users/player/downloads",
+    "c:/games",
+    "c:/temp",
+];
+
+/// Small files programs commonly look for.
+const HUSK_FILES: &[(&str, &str)] = &[
+    ("c:/windows/win.ini", "; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n[mci extensions]\r\n[files]\r\n[Mail]\r\nMAPI=1\r\n"),
+    ("c:/windows/system.ini", "; for 16-bit app support\r\n[386Enh]\r\nwoafont=dosapp.fon\r\n[drivers]\r\nwave=mmdrv.dll\r\ntimer=timer.drv\r\n[mci]\r\n"),
+    ("c:/windows/system32/drivers/etc/hosts", "127.0.0.1 localhost\r\n::1 localhost\r\n"),
+];

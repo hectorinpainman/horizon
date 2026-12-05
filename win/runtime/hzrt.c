@@ -340,7 +340,6 @@ API int _fseeki64(FILE *f, i64 off, int whence) { return fseek(f, (long)off, whe
 API long ftell(FILE *f) { return (long)hc(HC_FSEEK, f->fd, 0, 1, 0); }
 API i64 _ftelli64(FILE *f) { return (i64)hc(HC_FSEEK, f->fd, 0, 1, 0); }
 API void rewind(FILE *f) { fseek(f, 0, 0); f->err = 0; }
-API int remove(const char *p) { (void)p; return -1; }
 
 /* printf family: formatting is done by the host */
 typedef char *va_list;
@@ -621,24 +620,12 @@ API HANDLE LocalFree(HANDLE p) { free(p); return NULL; }
 
 extern u8 __ImageBase;
 static HANDLE exe_base(void) { return *(HANDLE *)(*(u64 *)(teb() + 0x60) + 0x10); }
-API HANDLE GetModuleHandleA(const char *n) { return n ? (HANDLE)&__ImageBase : exe_base(); }
-API HANDLE GetModuleHandleW(const u16 *n) { return n ? (HANDLE)&__ImageBase : exe_base(); }
+API HANDLE GetModuleHandleA(const char *n) { if (!n) return exe_base(); HANDLE h = (HANDLE)hc(107, (u64)n, 1, 0, 0); return h ? h : (HANDLE)&__ImageBase; }
+API HANDLE GetModuleHandleW(const u16 *n) { if (!n) return exe_base(); char a[260]; int i = 0; for (; n[i] && i < 259; i++) a[i] = (char)n[i]; a[i] = 0; return GetModuleHandleA(a); }
 API BOOL GetModuleHandleExW(u32 fl, const u16 *n, HANDLE *h) { (void)fl; *h = GetModuleHandleW(n); return 1; }
-API u32 GetModuleFileNameA(HANDLE m, char *b, u32 n) {
-    (void)m;
-    static const char p[] = "C:\\program.exe";
-    u32 l = sizeof p - 1 < n ? sizeof p - 1 : n - 1;
-    memcpy(b, p, l); b[l] = 0;
-    return l;
-}
-API u32 GetModuleFileNameW(HANDLE m, u16 *b, u32 n) {
-    char a[64]; u32 l = GetModuleFileNameA(m, a, n < 64 ? n : 64);
-    for (u32 i = 0; i <= l; i++) b[i] = (u8)a[i];
-    return l;
-}
 /* Looks names up in this DLL's own export table. */
 API void *GetProcAddress(HANDLE mod, const char *name) {
-    (void)mod;
+    if (mod && mod != (HANDLE)&__ImageBase) { void *p = (void *)hc(108, (u64)mod, (u64)name, 0, 0); if (!p) SetLastError(127); return p; }
     u8 *b = &__ImageBase;
     u32 pe = *(u32 *)(b + 0x3c);
     u32 ed = *(u32 *)(b + pe + 24 + 112);
@@ -655,9 +642,20 @@ static int served(const char *n) {
     char l[64]; int i = 0;
     for (; n[i] && i < 63; i++) l[i] = (char)tolower(n[i]);
     l[i] = 0;
-    return !strncmp(l, "kernel32", 8) || !strncmp(l, "kernelbase", 10) || !strncmp(l, "ucrtbase", 8) || !strncmp(l, "msvcrt", 6) || !strncmp(l, "ntdll", 5) || !strncmp(l, "api-ms-win-", 11);
+    return !strncmp(l, "kernel32", 8) || !strncmp(l, "kernelbase", 10) || !strncmp(l, "ucrtbase", 8) || !strncmp(l, "msvcrt", 6) || !strncmp(l, "ntdll", 5) || !strncmp(l, "api-ms-win-", 11)
+        || !strncmp(l, "user32", 6) || !strncmp(l, "gdi32", 5) || !strncmp(l, "winmm", 5) || !strncmp(l, "dsound", 6) || !strncmp(l, "dinput", 6) || !strncmp(l, "xinput", 6);
 }
-API HANDLE LoadLibraryA(const char *n) { if (served(n)) return (HANDLE)&__ImageBase; SetLastError(126); return NULL; }
+static void run_dll_inits(void) {
+    u64 base, e;
+    while ((e = hc(109, (u64)&base, 0, 0, 0))) ((BOOL (*)(HANDLE, u32, void *))e)((HANDLE)base, 1, NULL);
+}
+API HANDLE LoadLibraryA(const char *n) {
+    if (served(n)) return (HANDLE)&__ImageBase;
+    HANDLE h = (HANDLE)hc(107, (u64)n, 0, 0, 0); /* one of the program's own DLLs */
+    run_dll_inits();
+    if (!h) SetLastError(126);
+    return h;
+}
 API HANDLE LoadLibraryExA(const char *n, HANDLE f, u32 fl) { (void)f; (void)fl; return LoadLibraryA(n); }
 API HANDLE LoadLibraryW(const u16 *n) { char a[64]; int i = 0; for (; n[i] && i < 63; i++) a[i] = (char)n[i]; a[i] = 0; return LoadLibraryA(a); }
 API HANDLE LoadLibraryExW(const u16 *n, HANDLE f, u32 fl) { (void)f; (void)fl; return LoadLibraryW(n); }
@@ -692,14 +690,11 @@ API void GetSystemInfo(u8 *si) {
     *(u32 *)(si + 40) = 0x10000;            /* allocation granularity */
 }
 API void GetNativeSystemInfo(u8 *si) { GetSystemInfo(si); }
-API u32 GetEnvironmentVariableA(const char *n, char *b, u32 s) { (void)n; (void)b; (void)s; SetLastError(203); return 0; }
-API u32 GetEnvironmentVariableW(const u16 *n, u16 *b, u32 s) { (void)n; (void)b; (void)s; SetLastError(203); return 0; }
 API BOOL SetEnvironmentVariableA(const char *n, const char *v) { (void)n; (void)v; return 1; }
 API BOOL SetEnvironmentVariableW(const u16 *n, const u16 *v) { (void)n; (void)v; return 1; }
 static u16 empty_env[2];
 API u16 *GetEnvironmentStringsW(void) { return empty_env; }
 API BOOL FreeEnvironmentStringsW(u16 *e) { (void)e; return 1; }
-API char *getenv(const char *n) { (void)n; return NULL; }
 
 /* ------------------------------------------------------------ KERNEL32: threads (single-threaded) */
 API BOOL InitOnceExecuteOnce(u64 *once, BOOL (*f)(void *, void *, void **), void *p, void **ctx) {
@@ -777,3 +772,4 @@ API void AcquireSRWLockShared(void *l) { AcquireSRWLockExclusive(l); }
 API void ReleaseSRWLockShared(void *l) { ReleaseSRWLockExclusive(l); }
 
 #include "audio.c"
+#include "fs.c"

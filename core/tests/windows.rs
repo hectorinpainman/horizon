@@ -45,7 +45,7 @@ fn files_formatting_strings() {
     let m = check(include_bytes!("../../win/tests/files.exe"), include_str!("../../win/tests/files.expected"));
     // the file the program wrote is visible to the host
     let w = m.win.as_ref().unwrap();
-    assert_eq!(w.vfs["data.txt"], b"line 0: 0\nline 1: 1\nline 2: 4\nline 3: 9\nline 4: 16\n");
+    assert_eq!(w.vfs["c:/games/program/data.txt"], b"line 0: 0\nline 1: 1\nline 2: 4\nline 3: 9\nline 4: 16\n");
 }
 
 #[test]
@@ -103,9 +103,11 @@ fn program_folder_with_its_own_dll() {
     let mut m = Machine::new(64 << 20);
     m.files.insert("engine.dll".into(), include_bytes!("../../win/tests/game/engine.dll").to_vec());
     m.files.insert("data/level.txt".into(), b"forest\n".to_vec());
+    m.files.insert("plugins/bonus.dll".into(), include_bytes!("../../win/tests/game/bonus.dll").to_vec());
     m.start_windows(include_bytes!("../../win/tests/game/game.exe"), "game.exe").unwrap();
     m.run(2_000_000_000);
     let out = String::from_utf8_lossy(&m.cpu.output).into_owned();
-    assert_eq!(out, "started as game.exe\nengine ready 42, 2+3=5\nlevel: forest\n", "{}", report(&m, &out));
+    assert_eq!(out, "started as game.exe\nengine ready 42, 2+3=5\nlevel: forest\nexe: C:\\games\\game\\game.exe\nplugin: 1007\nmissing dll: not found\nsave exists: 1\nwin.ini: 1, fonts dir: 1\nfound 1 data file(s), last level.txt\n", "{}", report(&m, &out));
+    assert!(m.win.as_ref().unwrap().vfs.contains_key("c:/users/player/appdata/roaming/mygame/save.dat"));
     assert!(m.win.as_ref().unwrap().missing().is_empty());
 }
