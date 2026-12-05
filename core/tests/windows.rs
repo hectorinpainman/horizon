@@ -54,11 +54,19 @@ fn floating_point_nbody() {
 }
 
 #[test]
-fn level_2_api_is_reported() {
+fn message_box_runs_at_level_2() {
     let (m, out) = run_exe(include_bytes!("../../win/tests/level2.exe"));
     let w = m.win.as_ref().unwrap();
-    assert_eq!(out, "about to open a message box\n");
-    assert_eq!(w.needed_level(), 2);
+    assert_eq!(out, "about to open a message box\n[MessageBox] HORIZON: Hello\nnot reached\n", "{}", report(&m, &out));
+    assert_eq!((w.needed_level(), w.exit_code), (1, Some(0)));
+}
+
+#[test]
+fn level_3_api_is_reported() {
+    let (m, out) = run_exe(include_bytes!("../../win/tests/level3.exe"));
+    let w = m.win.as_ref().unwrap();
+    assert_eq!(out, "asking winmm for the time\n");
+    assert_eq!(w.needed_level(), 3);
     let e = w.error.as_deref().unwrap_or("");
-    assert!(e.contains("USER32.dll!MessageBoxA") && e.contains("level 2"), "{e}");
+    assert!(e.contains("WINMM.dll!timeGetTime") && e.contains("level 3") && e.contains("up to level 2"), "{e}");
 }

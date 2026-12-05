@@ -9,6 +9,8 @@
  * printf formatting, maths) goes through hypercalls: the instruction
  * 0F 3F with the call number in RAX and arguments in RCX, RDX, R8, R9.
  *
+ * Level 2 (USER32 and GDI32) is in gui.c, included at the end.
+ *
  * Built with: zig cc -target x86_64-windows-gnu -shared -nostdlib (see build.sh)
  * Single-threaded: locks are no-ops.
  */
@@ -734,5 +736,8 @@ API long InterlockedDecrement(long volatile *p) { return --*p; }
 API long InterlockedExchange(long volatile *p, long v) { long o = *p; *p = v; return o; }
 API long InterlockedCompareExchange(long volatile *p, long v, long c) { long o = *p; if (o == c) *p = v; return o; }
 
+/* ------------------------------------------------------------ level 2: USER32 and GDI32 */
+#include "gui.c"
+
 /* Called by the loader before the program starts. */
-API BOOL __stdcall DllMainCRTStartup(HANDLE h, u32 reason, void *r) { (void)h; (void)reason; (void)r; return 1; }
+API BOOL __stdcall DllMainCRTStartup(HANDLE h, u32 reason, void *r) { (void)h; (void)r; if (reason == 1) gui_init(); return 1; }

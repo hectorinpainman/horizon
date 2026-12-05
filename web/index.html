@@ -43,7 +43,15 @@ select{font-size:16px}
 button.go{background:var(--ink);color:var(--panel);border-color:var(--ink)}
 button:disabled{opacity:.45;cursor:default}
 button:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
-#fb{display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
+.screen{position:relative}
+.dlg{position:absolute;inset:0;display:grid;place-items:center;background:#0006;border-radius:8px}
+.dlg[hidden]{display:none}
+.dlgbox{background:#c0c0c0;color:#000;min-width:min(320px,90%);max-width:90%;border:2px solid #fff;border-right-color:#404040;border-bottom-color:#404040;font:15px/1.4 Inter,sans-serif}
+.dlgcap{background:#000080;color:#fff;font-weight:600;padding:4px 8px}
+.dlgbox p{margin:14px 16px;white-space:pre-wrap}
+.dlgbtns{display:flex;gap:8px;justify-content:center;padding:0 16px 14px}
+.dlgbtns button{background:#c0c0c0;color:#000;border:2px solid #fff;border-right-color:#404040;border-bottom-color:#404040;border-radius:0;min-width:80px}
+#fb{touch-action:none;display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
 #gpu{display:block;width:100%;aspect-ratio:8/5;background:#000;border-radius:8px;margin-bottom:10px}
 #fb[hidden],#gpu[hidden]{display:none}
 pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -75,7 +83,8 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
           <option value="win:basics">Windows: basics.exe (C runtime)</option>
           <option value="win:files">Windows: files.exe (files, printf)</option>
           <option value="win:nbody">Windows: nbody.exe (floating point)</option>
-          <option value="win:level2">Windows: level2.exe (needs level 2)</option>
+          <option value="win:window">Windows: window.exe (level 2: windows, GDI, controls)</option>
+          <option value="win:level2">Windows: level2.exe (message box)</option>
           <option value="fib">fib: Fibonacci 0–90</option>
           <option value="primes">primes: sieve to 1,000,000</option>
           <option value="bench">bench: 200M-instruction hot loop</option>
@@ -99,7 +108,12 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
     </div>
     <div class="pan">
       <h2 style="font-size:20px;margin-bottom:10px">Screen and console</h2>
-      <canvas id="fb" width="320" height="200" hidden></canvas>
+      <div class="screen">
+        <canvas id="fb" width="320" height="200" hidden></canvas>
+        <div id="dlg" class="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlgCap">
+          <div class="dlgbox"><div class="dlgcap" id="dlgCap"></div><p id="dlgText"></p><div class="dlgbtns" id="dlgBtns"></div></div>
+        </div>
+      </div>
       <canvas id="gpu" width="640" height="400" hidden></canvas>
       <pre class="mono" id="out"></pre>
     </div>
@@ -155,7 +169,7 @@ async function loadProgram() {
   $('winInfo').textContent = '';
   if (name.startsWith('win')) {
     bin = userExe || new Uint8Array(await (await fetch('win/' + name.slice(4) + '.exe')).arrayBuffer());
-    try { m.startWindows(bin); }
+    try { m.startWindows(bin); m.realtime(true); }
     catch (e) { $('status').textContent = 'Cannot run this program: ' + e.message; $('run').disabled = true; return; }
     $('run').disabled = false;
     showWinInfo();
@@ -166,7 +180,7 @@ async function loadProgram() {
     bin = new Uint8Array(await (await fetch('programs/' + name + '.bin')).arrayBuffer());
     m.load(bin);
   }
-  $('fb').hidden = true; $('gpu').hidden = true; drawnFrames = 0; $('gpuInfo').textContent = '';
+  $('fb').hidden = true; $('gpu').hidden = true; $('dlg').hidden = true; drawnFrames = 0; $('gpuInfo').textContent = '';
   $('out').textContent = '';
   prev = []; render(); $('mips').textContent = '0.0'; $('jitStats').textContent = '';
   $('step').disabled = false;
@@ -218,8 +232,64 @@ function drawScreen() {
   for (let i = 0; i < dst.length; i += 4) { dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = 255; }
   ctx.putImageData(img, 0, 0);
 }
+/* ---- Windows programs: mouse/touch on the desktop, keyboard, message boxes */
+const isWin = () => m && $('prog').value.startsWith('win');
+let ptrButtons = 0;
+function desk(e) {
+  const c = $('fb'), r = c.getBoundingClientRect();
+  return [Math.floor((e.clientX - r.left) * c.width / r.width), Math.floor((e.clientY - r.top) * c.height / r.height)];
+}
+for (const [type, fn] of [
+  ['pointerdown', e => { ptrButtons |= e.button === 2 ? 2 : 1; $('fb').setPointerCapture(e.pointerId); }],
+  ['pointerup', e => { ptrButtons &= e.button === 2 ? ~2 : ~1; }],
+  ['pointercancel', () => { ptrButtons = 0; }],
+  ['pointermove', () => {}],
+]) {
+  $('fb').addEventListener(type, e => {
+    if (!isWin() || !running) return;
+    fn(e);
+    const [x, y] = desk(e);
+    m.mouse(x, y, ptrButtons);
+    e.preventDefault();
+  });
+}
+$('fb').addEventListener('contextmenu', e => { if (isWin()) e.preventDefault(); });
+const VK = { Enter: 13, Escape: 27, Backspace: 8, Tab: 9, ' ': 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Shift: 16, Control: 17, Alt: 18, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45 };
+function vkOf(e) {
+  if (VK[e.key] !== undefined) return VK[e.key];
+  if (/^F([1-9]|1[0-2])$/.test(e.key)) return 111 + +e.key.slice(1);
+  const k = e.key.length === 1 ? e.key.toUpperCase().charCodeAt(0) : 0;
+  return (k >= 48 && k <= 57) || (k >= 65 && k <= 90) ? k : (e.code.startsWith('Key') ? e.code.charCodeAt(3) : e.code.startsWith('Digit') ? e.code.charCodeAt(5) : 0);
+}
+for (const type of ['keydown', 'keyup']) {
+  addEventListener(type, e => {
+    if (!isWin() || !running || e.target.closest('select,button,input')) return;
+    const vk = vkOf(e);
+    if (!vk) return;
+    const ch = type === 'keydown' ? (e.key.length === 1 ? e.key.charCodeAt(0) : { 13: 13, 8: 8, 9: 9, 27: 27 }[vk] || 0) : 0;
+    m.keyVk(vk, type === 'keydown', ch < 256 ? ch : 0);
+    e.preventDefault();
+  });
+}
+function checkDialog() {
+  if (!isWin() || !$('dlg').hidden) return;
+  const d = m.dialog();
+  if (!d) return;
+  const sets = { 0: [['OK', 1]], 1: [['OK', 1], ['Cancel', 2]], 2: [['Abort', 3], ['Retry', 4], ['Ignore', 5]], 3: [['Yes', 6], ['No', 7], ['Cancel', 2]], 4: [['Yes', 6], ['No', 7]], 5: [['Retry', 4], ['Cancel', 2]] };
+  $('dlgCap').textContent = d.caption;
+  $('dlgText').textContent = d.text;
+  $('dlgBtns').replaceChildren(...(sets[d.type & 15] || sets[0]).map(([label, id]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = () => { $('dlg').hidden = true; m.answer(id); };
+    return b;
+  }));
+  $('dlg').hidden = false;
+  $('dlgBtns').firstChild.focus();
+}
+
 addEventListener('keydown', e => {
-  if (!m || !running || e.target.closest('select,button')) return;
+  if (!m || !running || isWin() || e.target.closest('select,button')) return;
   const special = { Enter: 13, Backspace: 8, Escape: 27, Tab: 9 };
   const code = e.key.length === 1 ? e.key.charCodeAt(0) : special[e.key];
   if (code !== undefined && code < 256) { m.key(code); e.preventDefault(); }
@@ -229,7 +299,7 @@ function showWinInfo(done) {
   if (!m || !m.ex.hz_win_info) return;
   const info = m.winInfo();
   if (!info.loaded) return;
-  const parts = ['Windows compatibility level needed: ' + info.level + ' (HORIZON provides level 1).'];
+  const parts = ['Windows compatibility level needed: ' + info.level + ' (HORIZON provides up to level ' + info.provided + ').'];
   if (info.missing.length) parts.push('Not provided yet: ' + info.missing.slice(0, 8).join(', ') + (info.missing.length > 8 ? ' and ' + (info.missing.length - 8) + ' more.' : '.'));
   if (done && info.exit_code !== null) parts.push('Exit code ' + info.exit_code + '.');
   if (done && info.error) parts.push(info.error);
@@ -271,7 +341,10 @@ $('run').onclick = async () => {
       $('mips').textContent = (Number(m.icount() - c0) / ((now - t0) / 1000) / 1e6).toFixed(1);
       render(); lastShow = now;
     }
-    if (st === 6) $('status').textContent = 'Waiting for input (type on your keyboard).';
+    if (st === 6) {
+      $('status').textContent = isWin() ? 'Running. Use the mouse and keyboard on the screen.' : 'Waiting for input (type on your keyboard).';
+      if (isWin()) { checkDialog(); render(); }
+    }
     else if (st !== 0) { finish(st); return; }
     requestAnimationFrame(loop);
   };

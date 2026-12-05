@@ -10,7 +10,7 @@ $ZIG cc -target x86_64-windows-gnu -O2 -shared -nostdlib -ffreestanding -fno-bui
 rm -f runtime/hzrt.lib runtime/hzrt.pdb
 for t in tests/*.c; do
     [ -e "$t" ] || continue
-    $ZIG cc -target x86_64-windows-gnu -O2 "$t" -o "${t%.c}.exe" -luser32
+    $ZIG cc -target x86_64-windows-gnu -O2 "$t" -o "${t%.c}.exe" -luser32 -lgdi32 -lwinmm
     rm -f "${t%.c}.pdb"
 done
 ls -l runtime/hzrt.dll tests/*.exe 2>/dev/null || true

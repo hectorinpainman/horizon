@@ -59,6 +59,21 @@ export class Machine {
 
   key(code) { this.ex.hz_key(code); }
 
+  /** Windows programs: mouse in desktop pixels, buttons 1 = left, 2 = right. */
+  mouse(x, y, buttons) { this.ex.hz_mouse(x | 0, y | 0, buttons); }
+  /** Windows programs: virtual-key code, down?, typed character code (0 if none). */
+  keyVk(vk, down, ch = 0) { this.ex.hz_key_vk(vk, down ? 1 : 0, ch); }
+  /** Use wall-clock time for Windows timers and ask before answering message boxes. */
+  realtime(on) { this.ex.hz_win_realtime(on ? 1 : 0); this.clock = on; }
+  /** A pending MessageBox { caption, text, type }, or null. */
+  dialog() {
+    const ptr = this.ex.hz_dialog(), n = this.ex.hz_win_info_len();
+    if (!n) return null;
+    const [caption, text, type] = new TextDecoder().decode(new Uint8Array(this.ex.memory.buffer, ptr, n).slice()).split('\n');
+    return { caption, text, type: +type };
+  }
+  answer(result) { this.ex.hz_dialog_answer(result); }
+
   /** The framebuffer as { w, h, pixels: Uint8Array (BGRA) }, or null. */
   framebuffer() {
     const ptr = this.ex.hz_fb_ptr();

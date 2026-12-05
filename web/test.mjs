@@ -90,7 +90,7 @@ if (osProblems.length) failed = true;
 
 // ---- Milestone 5: Windows programs (level 1), with and without the JIT
 const winRows = [];
-for (const name of ['hello', 'basics', 'files', 'nbody', 'level2']) {
+for (const name of ['hello', 'basics', 'files', 'nbody', 'level2', 'level3']) {
   const exe = new Uint8Array(await readFile(`${dir}/win/${name}.exe`));
   let expected = null;
   try { expected = (await readFile(`${dir}/win/${name}.expected`, 'utf8')); } catch {}
@@ -108,13 +108,35 @@ for (const name of ['hello', 'basics', 'files', 'nbody', 'level2']) {
   const problems = [];
   if (a.out !== b.out || a.icount !== b.icount) problems.push('JIT and interpreter differ');
   if (expected !== null && a.out !== expected) problems.push('output differs from native: ' + JSON.stringify(a.out.slice(0, 200)));
-  if (name === 'level2' && !(a.info.error || '').includes('USER32.dll!MessageBoxA')) problems.push('level-2 API not reported');
-  if (name !== 'level2' && a.info.error) problems.push(a.info.error);
+  if (name === 'level3' && !(a.info.error || '').includes('WINMM.dll!timeGetTime')) problems.push('level-3 API not reported');
+  if (name !== 'level3' && a.info.error) problems.push(a.info.error);
   winRows.push({
     program: name + '.exe', level: a.info.level, instructions: Number(a.icount).toLocaleString('en'),
     'interp ms': a.ms.toFixed(0), 'JIT ms': b.ms.toFixed(0), exit: a.info.exit_code,
     result: problems.length ? 'FAIL: ' + problems.join('; ') : 'ok',
   });
+  if (problems.length) failed = true;
+}
+// level 2: the GUI program, driven with the same input in both modes
+{
+  const outs = [];
+  for (const jit of [false, true]) {
+    const m = new Machine(ex, { ram: 64 << 20, jit });
+    m.startWindows(new Uint8Array(await readFile(`${dir}/win/window.exe`)));
+    const settle = () => { let st; do st = m.run(1000); while (st === 0); return st; };
+    settle();
+    const [cx, cy] = [102, 74];
+    for (const [x, y, b] of [[cx + 198, cy + 186, 1], [cx + 198, cy + 186, 0]]) m.mouse(x, y, b);
+    m.keyVk(65, true, 65); m.keyVk(65, false, 0);
+    settle();
+    for (const [x, y, b] of [[cx + 70, cy + 135, 1], [cx + 70, cy + 135, 0]]) m.mouse(x, y, b);
+    const st = settle();
+    outs.push({ st, out: m.output, icount: m.icount(), info: m.winInfo() });
+  }
+  const problems = [];
+  if (outs[0].out !== outs[1].out || outs[0].icount !== outs[1].icount) problems.push('JIT and interpreter differ');
+  if (!outs[0].out.includes('button clicked') || outs[0].info.exit_code !== 7) problems.push('unexpected trace: ' + JSON.stringify(outs[0].out));
+  winRows.push({ program: 'window.exe', level: outs[0].info.level, instructions: Number(outs[0].icount).toLocaleString('en'), 'interp ms': '-', 'JIT ms': '-', exit: outs[0].info.exit_code, result: problems.length ? 'FAIL: ' + problems.join('; ') : 'ok' });
   if (problems.length) failed = true;
 }
 console.table(winRows);

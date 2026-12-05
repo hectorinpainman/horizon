@@ -15,7 +15,7 @@ swappable backends. It must run the same way on desktop browsers and on an iPad.
 | 2 | WebAssembly block translator (JIT), ≥3× the interpreter | Done (30× on the hot loop) |
 | 3 | Virtual computer: paging, interrupts, devices, storage | Done: boots a test OS from disk |
 | 4 | Graphics IR (WebGPU + WebGL2) and guest networking stack | Done: textured 3D cube, TCP/UDP loopback |
-| 5 | PE32+ loader and selected Win32 APIs | Level 1 done: real Windows console .exe files run |
+| 5 | PE32+ loader and selected Win32 APIs | Levels 1 and 2 done: console and simple GUI .exe files run |
 
 ## The HORIZON machine (Milestone 3)
 
@@ -93,6 +93,24 @@ formatting, floating point (n-body), and a level-2 call that must be
 reported. CI runs them with and without the JIT and requires identical
 results. In the page you can pick one, or load your own `.exe`.
 
+## Windows level 2: windows, messages, GDI
+
+Simple GUI programs run too. The host (`core/src/gui.rs`) is the window
+manager: an 800x600 desktop, windows with title bars and close boxes,
+z-order, dragging, focus, mouse and keyboard input, timers and the message
+queue, plus GDI drawing (pens, brushes, fonts, lines, rectangles, ellipses,
+polygons, text, bitmaps, DIB sections, BitBlt/StretchBlt/StretchDIBits).
+The runtime (`win/runtime/gui.c`) provides USER32 and GDI32 to the program:
+window classes, CreateWindowEx, the message loop, window procedures,
+DefWindowProc, BUTTON and STATIC controls, and MessageBox (a dialog in the
+page; answered automatically in tests).
+
+Text uses the Spleen 8x16 bitmap font by Frederic Cambus (BSD 2-Clause,
+`assets/fonts/`), converted by `tools/bdf2rs.py`.
+
+`win/tests/window.c` exercises all of it; `core/tests/gui.rs` checks its
+message trace, exact desktop pixels, input, dragging and closing.
+
 ## Windows compatibility levels
 
 Programs are tagged with the level of Windows API coverage they need,
@@ -100,8 +118,8 @@ so each game only pays for the emulation it uses:
 
 | Level | Covers |
 | --- | --- |
-| 1 | Console programs: PE loader, process/thread basics, files, console I/O |
-| 2 | Simple windowed programs: windows, messages, GDI drawing, input, timers |
+| 1 | Console programs: PE loader, process/thread basics, files, console I/O (provided) |
+| 2 | Simple windowed programs: windows, messages, GDI drawing, input, timers (provided) |
 | 3 | 2D games: DirectDraw / early Direct3D, sound, joystick |
 | 4 | 3D games: Direct3D 9-era graphics through HorizonGPU (WebGPU/WebGL2) |
 | 5 | Broad compatibility: DirectX 10/11-era APIs, more of the Win32 surface |

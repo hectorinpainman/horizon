@@ -42,6 +42,9 @@ pub const HC_CMDLINE: u64 = 15;
 pub const HC_MATH: u64 = 16;
 pub const HC_STRTOD: u64 = 17;
 pub const HC_DEBUG: u64 = 18;
+/// Level 2 (windows, messages, GDI): 32..=64, see `gui_call`.
+pub const HC_GUI_FIRST: u64 = 32;
+pub const HC_GDI: u64 = 64;
 
 const TEB: u64 = 0x7FFD_0000;
 const PEB: u64 = 0x7FFC_0000;
@@ -55,10 +58,13 @@ const ARGS: u64 = 0x7FFB_0000;
 /// The runtime DLL, built from win/runtime by win/build.sh.
 pub const RUNTIME_DLL: &[u8] = include_bytes!("../../win/runtime/hzrt.dll");
 
-/// DLLs whose functions the HORIZON runtime provides (level 1).
+/// The highest compatibility level HORIZON provides.
+pub const PROVIDED_LEVEL: u8 = 2;
+
+/// DLLs whose functions the HORIZON runtime provides (levels 1 and 2).
 fn served(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
-    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll")
+    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll")
         || d.starts_with("api-ms-win-crt-")
         || d.starts_with("api-ms-win-core-")
 }
@@ -68,8 +74,9 @@ pub fn level_of(dll: &str) -> u8 {
     let d = dll.to_ascii_lowercase();
     let d = d.trim_end_matches(".dll");
     match d {
+        "user32" | "gdi32" => 2,
         _ if served(dll) => 1,
-        "user32" | "gdi32" | "comctl32" | "comdlg32" | "shell32" | "advapi32" | "ole32" | "oleaut32" | "shlwapi" | "version" | "imm32" => 2,
+        "comctl32" | "comdlg32" | "shell32" | "advapi32" | "ole32" | "oleaut32" | "shlwapi" | "version" | "imm32" => 2,
         "ddraw" | "dsound" | "winmm" | "dinput" | "dinput8" | "xinput1_3" | "xinput1_4" | "xinput9_1_0" | "ws2_32" | "wsock32" | "d3d8" => 3,
         "d3d9" | "d3dx9_43" | "opengl32" | "glu32" => 4,
         _ => 5,
@@ -104,6 +111,32 @@ pub struct WinProcess {
     pub vfs: HashMap<String, Vec<u8>>,
     /// Extra virtual time from Sleep, in nanoseconds.
     sleep_ns: u64,
+    /// Level 2: windows and GDI.
+    pub gui: crate::gui::Gui,
+    /// Use the host's wall clock (set by the page) instead of virtual time.
+    pub realtime: bool,
+    pub host_us: u64,
+    /// Set by the wait hypercall: the CPU should idle until there is work.
+    pub wait: bool,
+}
+
+/// Guest memory for GDI calls.
+struct GuestMem<'a> {
+    p: &'a mut WinProcess,
+    cpu: &'a Cpu,
+    mem: &'a mut Memory,
+}
+
+impl crate::gui::Guest for GuestMem<'_> {
+    fn read(&mut self, va: u64, len: usize) -> Option<Vec<u8>> {
+        self.p.read(self.mem, va, len)
+    }
+    fn write(&mut self, va: u64, data: &[u8]) -> bool {
+        self.p.write(self.mem, va, data)
+    }
+    fn alloc(&mut self, len: u64) -> u64 {
+        self.p.alloc(self.cpu, self.mem, len).unwrap_or(0)
+    }
 }
 
 struct VFile {
@@ -433,6 +466,10 @@ impl WinProcess {
             files: vec![None, None, None],
             vfs: HashMap::new(),
             sleep_ns: 0,
+            gui: crate::gui::Gui::default(),
+            realtime: false,
+            host_us: 0,
+            wait: false,
         };
         cpu.reset(0, 0);
         let pml4 = p.frame(mem)?;
@@ -631,13 +668,13 @@ impl WinProcess {
                 let name = self.stub_names.get(a as usize).cloned().unwrap_or_default();
                 let dll = name.split('!').next().unwrap_or("");
                 self.error = Some(format!(
-                    "unsupported Windows API: {name} (compatibility level {}; HORIZON provides level 1)",
+                    "unsupported Windows API: {name} (compatibility level {}; HORIZON provides up to level {PROVIDED_LEVEL})",
                     level_of(dll)
                 ));
                 self.exit_code = Some(0xC000_0139);
                 return false;
             }
-            HC_CLOCK => cpu.icount + self.sleep_ns,
+            HC_CLOCK => self.now(cpu.icount),
             HC_SLEEP => {
                 self.sleep_ns += a.min(1 << 40) * 1_000_000;
                 0
@@ -747,9 +784,242 @@ impl WinProcess {
                 }
                 0
             }
+            HC_GUI_FIRST..=HC_GDI => {
+                let mut gui = std::mem::take(&mut self.gui);
+                let r = self.gui_call(&mut gui, n, [a, b, c, d], cpu, mem, out);
+                self.gui = gui;
+                r
+            }
             _ => u64::MAX,
         };
         self.ret(cpu, r)
+    }
+
+    /// Current time in nanoseconds: virtual (instructions plus Sleep) or
+    /// the host's wall clock.
+    pub fn now(&self, icount: u64) -> u64 {
+        if self.realtime { self.host_us * 1000 } else { icount + self.sleep_ns }
+    }
+
+    /// Idle until `t` (virtual time only).
+    pub fn advance_to(&mut self, icount: u64, t: u64) {
+        let now = self.now(icount);
+        if t > now && !self.realtime {
+            self.sleep_ns += t - now;
+        }
+    }
+
+    fn gui_call(&mut self, g: &mut crate::gui::Gui, n: u64, a: [u64; 4], cpu: &mut Cpu, mem: &mut Memory, out: &mut Vec<u8>) -> u64 {
+        use crate::gui::*;
+        let s = |p: &WinProcess, mem: &Memory, va: u64| String::from_utf8_lossy(&p.cstr(mem, va, 4096).unwrap_or_default()).into_owned();
+        let h = a[0] as u32;
+        let i32s = |v: u64| (v as u32 as i32, (v >> 32) as u32 as i32);
+        match n {
+            32 => {
+                // create(params): exstyle, style, x, y, w, h, parent, id, class, title
+                let Some(raw) = self.read(mem, a[0], 80) else { return 0 };
+                let q = |k: usize| u64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap());
+                let (class, title) = (s(self, mem, q(8)), if q(9) != 0 { s(self, mem, q(9)) } else { String::new() });
+                g.create(&class, &title, q(1) as u32, q(0) as u32, q(2) as i32, q(3) as i32, q(4) as i32, q(5) as i32, q(6) as u32, q(7)) as u64
+            }
+            33 => {
+                g.destroy(h);
+                1
+            }
+            34 => {
+                let now = self.now(cpu.icount);
+                match g.next_message(a[1] as u32, a[2] != 0, now) {
+                    Some(m) => {
+                        let (mx, my) = g.mouse;
+                        let mut msg = Vec::with_capacity(48);
+                        msg.extend((m.hwnd as u64).to_le_bytes());
+                        msg.extend(m.msg.to_le_bytes());
+                        msg.extend([0; 4]);
+                        msg.extend(m.wparam.to_le_bytes());
+                        msg.extend(m.lparam.to_le_bytes());
+                        msg.extend(((now / 1_000_000) as u32).to_le_bytes());
+                        msg.extend(mx.to_le_bytes());
+                        msg.extend(my.to_le_bytes());
+                        msg.extend([0; 4]);
+                        self.write(mem, a[0], &msg);
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            35 => {
+                self.wait = true;
+                0
+            }
+            36 => {
+                if a[1] as u32 == WM_QUIT {
+                    g.quit = Some(a[2]);
+                } else {
+                    g.post(h, a[1] as u32, a[2], a[3]);
+                }
+                1
+            }
+            37 => g.show(h, a[1] as u32) as u64,
+            38 => {
+                g.invalidate(h, a[1] != 0);
+                1
+            }
+            39 => {
+                // BeginPaint: returns hdc; writes PAINTSTRUCT
+                let Some(w) = g.windows.get_mut(&h) else { return 0 };
+                let erase = std::mem::take(&mut w.erase);
+                w.invalid = false;
+                let (cw, ch) = w.client_size();
+                let hdc = g.get_dc(h);
+                let mut ps = vec![0u8; 72];
+                ps[..8].copy_from_slice(&(hdc as u64).to_le_bytes());
+                ps[8..12].copy_from_slice(&(erase as u32).to_le_bytes());
+                ps[20..24].copy_from_slice(&cw.to_le_bytes());
+                ps[24..28].copy_from_slice(&ch.to_le_bytes());
+                self.write(mem, a[1], &ps);
+                hdc as u64
+            }
+            40 => {
+                if let Some(w) = g.windows.get_mut(&h) {
+                    w.invalid = false;
+                }
+                1
+            }
+            41 => g.get_dc(h) as u64,
+            42 => {
+                g.release_dc(h);
+                1
+            }
+            43 => {
+                // rect(hwnd, RECT*, 0 client / 1 window (screen))
+                let Some(w) = g.windows.get(&h) else { return 0 };
+                let r = if a[2] == 0 {
+                    let (cw, ch) = w.client_size();
+                    [0, 0, cw, ch]
+                } else {
+                    [w.x, w.y, w.x + w.w, w.y + w.h]
+                };
+                let bytes: Vec<u8> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.write(mem, a[1], &bytes) as u64
+            }
+            44 => {
+                let t = s(self, mem, a[1]);
+                if let Some(w) = g.windows.get_mut(&h) {
+                    w.title = t;
+                    if w.parent != 0 {
+                        w.invalid = true;
+                    }
+                }
+                1
+            }
+            45 => {
+                let Some(w) = g.windows.get(&h) else { return 0 };
+                let mut t = w.title.clone().into_bytes();
+                if a[2] > 0 {
+                    t.truncate(a[2] as usize - 1);
+                    let n = t.len();
+                    t.push(0);
+                    self.write(mem, a[1], &t);
+                    n as u64
+                } else {
+                    w.title.len() as u64
+                }
+            }
+            46 => {
+                let Some(w) = g.windows.get(&h) else { return 0 };
+                let (mut x, mut y) = i32s(a[1]);
+                let (mut ww, mut hh) = i32s(a[2]);
+                if a[3] & 2 != 0 {
+                    (x, y) = (w.x, w.y);
+                }
+                if a[3] & 1 != 0 {
+                    (ww, hh) = (w.w, w.h);
+                }
+                g.move_window(h, x, y, ww, hh);
+                1
+            }
+            47 => {
+                if a[2] == u64::MAX {
+                    g.timers.remove(&(h, a[1])).is_some() as u64
+                } else {
+                    let ns = a[2].max(10) * 1_000_000;
+                    let now = self.now(cpu.icount);
+                    g.timers.insert((h, a[1]), (ns, now + ns, 0)); // TIMERPROCs are kept by the runtime
+                    a[1].max(1)
+                }
+            }
+            48 => match a[0] {
+                0 | 16 | 78 => DESK_W as u64,
+                1 | 17 | 79 => DESK_H as u64,
+                4 => CAPTION as u64,
+                5 | 6 => 1,
+                7 | 8 | 32 | 33 => BORDER as u64,
+                19 => 1,
+                43 => 3,
+                _ => 0,
+            },
+            49 => {
+                if g.keys[(a[0] & 255) as usize] { 0x8000 } else { 0 }
+            }
+            50 => {
+                let (x, y) = g.mouse;
+                self.write(mem, a[0], &[x.to_le_bytes(), y.to_le_bytes()].concat()) as u64
+            }
+            51 => {
+                // MessageBox: 0 = still waiting for an answer
+                if let Some(r) = g.dialog_answer.take() {
+                    g.dialog = None;
+                    return r as u64;
+                }
+                if g.dialog.is_none() {
+                    let (text, cap) = (s(self, mem, a[0]), s(self, mem, a[1]));
+                    out.extend_from_slice(format!("[MessageBox] {cap}: {text}\n").as_bytes());
+                    if g.auto_dialogs {
+                        return 1; // IDOK
+                    }
+                    g.dialog = Some((text, cap, a[2] as u32));
+                }
+                0
+            }
+            52 => std::mem::replace(&mut g.focus, h) as u64,
+            53 => g.windows.get(&h).map_or(0, |w| w.parent as u64),
+            54 => g.set_capture(h) as u64,
+            55 => {
+                // style(hwnd, which 0 style / 1 exstyle / 2 id, new or u64::MAX)
+                let Some(w) = g.windows.get_mut(&h) else { return 0 };
+                let slot_old = match a[1] {
+                    0 => w.style as u64,
+                    1 => w.exstyle as u64,
+                    _ => w.id,
+                };
+                if a[2] != u64::MAX {
+                    match a[1] {
+                        0 => w.style = a[2] as u32,
+                        1 => w.exstyle = a[2] as u32,
+                        _ => w.id = a[2],
+                    }
+                }
+                slot_old
+            }
+            56 => g.windows.contains_key(&h) as u64,
+            57 => {
+                // client origin in screen coordinates: x | y << 32
+                let (x, y) = g.client_origin_pub(h);
+                (x as u32 as u64) | ((y as u32 as u64) << 32)
+            }
+            58 => {
+                // child window with this id
+                g.windows.iter().find(|(_, w)| w.parent == h && w.id == a[1]).map_or(0, |(k, _)| *k as u64)
+            }
+            HC_GDI => {
+                let n = (a[2] as usize).min(16);
+                let Some(raw) = self.read(mem, a[1], n * 8) else { return 0 };
+                let args: Vec<u64> = raw.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                let mut gm = GuestMem { p: self, cpu, mem };
+                g.gdi(a[0] as u32, &args, &mut gm)
+            }
+            _ => u64::MAX,
+        }
     }
 
     fn ret(&self, cpu: &mut Cpu, v: u64) -> bool {

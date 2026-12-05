@@ -13,7 +13,9 @@
 
 pub mod cpu;
 pub mod devices;
+pub mod font;
 pub mod gpu;
+pub mod gui;
 pub mod jit;
 pub mod memory;
 pub mod net;
@@ -214,6 +216,22 @@ impl Machine {
             if !self.cpu.idle {
                 return true;
             }
+            if let Some(w) = self.win.as_mut() {
+                // a Windows program waiting for a message
+                let now = w.now(self.cpu.icount);
+                if w.gui.has_work(now) || w.gui.dialog_answer.is_some() {
+                    self.cpu.idle = false;
+                    return true;
+                }
+                if !w.realtime && w.gui.dialog.is_none() {
+                    if let Some(t) = w.gui.next_timer() {
+                        w.advance_to(self.cpu.icount, t);
+                        self.cpu.idle = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
             if self.cpu.rflags & IF == 0 {
                 self.last = Some(Exception::Halt);
                 return true;
@@ -245,6 +263,9 @@ impl Machine {
                 let mut out = std::mem::take(&mut self.cpu.output);
                 let go_on = w.hypercall(&mut self.cpu, &mut self.mem, &mut out);
                 self.cpu.output = out;
+                if std::mem::take(&mut w.wait) {
+                    self.cpu.idle = true; // wait for a message (see service)
+                }
                 if !go_on {
                     self.last = Some(Exception::Halt);
                 }
@@ -381,6 +402,22 @@ impl Machine {
             Some(Exception::InvalidOpcode { opcode, .. }) => opcode as u64,
             Some(Exception::GeneralProtection { code }) => code as u64,
             _ => 0,
+        }
+    }
+
+    /// Mouse input for a Windows program (desktop coordinates).
+    pub fn mouse(&mut self, x: i32, y: i32, buttons: u32) {
+        if let Some(w) = self.win.as_mut() {
+            w.gui.mouse_event(x, y, buttons);
+            self.cpu.idle = false;
+        }
+    }
+
+    /// Keyboard input for a Windows program.
+    pub fn key_vk(&mut self, vk: u32, down: bool, ch: u32) {
+        if let Some(w) = self.win.as_mut() {
+            w.gui.key_event(vk, down, ch);
+            self.cpu.idle = false;
         }
     }
 
@@ -635,14 +672,26 @@ pub extern "C" fn hz_key(code: u32) {
 /// Host wall-clock time in microseconds (readable by the guest on ports 0x48/0x49).
 #[no_mangle]
 pub extern "C" fn hz_set_clock(us: u64) {
-    m().dev.clock_us = us;
+    let mm = m();
+    mm.dev.clock_us = us;
+    if let Some(w) = mm.win.as_mut() {
+        w.host_us = us;
+    }
 }
 
 /// Framebuffer as a pointer into this module's memory, or 0 if it is off
 /// or does not fit in RAM. Pixels are 32-bit BGRA, `hz_fb_w` x `hz_fb_h`.
+/// For a Windows program with windows, this is the composed desktop.
 #[no_mangle]
 pub extern "C" fn hz_fb_ptr() -> *const u8 {
     let mm = m();
+    if let Some(w) = mm.win.as_mut() {
+        if w.gui.windows.is_empty() {
+            return std::ptr::null();
+        }
+        w.gui.compose();
+        return w.gui.desktop.as_ptr() as *const u8;
+    }
     let (w, h, a) = (mm.dev.fb_w as u64, mm.dev.fb_h as u64, mm.dev.fb_addr);
     if !mm.dev.fb_on || w == 0 || h == 0 || a.saturating_add(w * h * 4) > mm.mem.size() as u64 {
         return std::ptr::null();
@@ -652,12 +701,51 @@ pub extern "C" fn hz_fb_ptr() -> *const u8 {
 
 #[no_mangle]
 pub extern "C" fn hz_fb_w() -> u32 {
-    m().dev.fb_w
+    if m().win.is_some() { gui::DESK_W as u32 } else { m().dev.fb_w }
 }
 
 #[no_mangle]
 pub extern "C" fn hz_fb_h() -> u32 {
-    m().dev.fb_h
+    if m().win.is_some() { gui::DESK_H as u32 } else { m().dev.fb_h }
+}
+
+/// Mouse for Windows programs: desktop coordinates, buttons (1 left, 2 right).
+#[no_mangle]
+pub extern "C" fn hz_mouse(x: i32, y: i32, buttons: u32) {
+    m().mouse(x, y, buttons);
+}
+
+/// Key for Windows programs: virtual-key code, 1 = down, character (0 if none).
+#[no_mangle]
+pub extern "C" fn hz_key_vk(vk: u32, down: u32, ch: u32) {
+    m().key_vk(vk, down != 0, ch);
+}
+
+/// Use the host clock (hz_set_clock) for Windows timers; message boxes then
+/// wait for `hz_dialog_answer`.
+#[no_mangle]
+pub extern "C" fn hz_win_realtime(on: u32) {
+    if let Some(w) = m().win.as_mut() {
+        w.realtime = on != 0;
+        w.gui.auto_dialogs = on == 0;
+    }
+}
+
+/// A pending MessageBox as "caption\ntext\ntype", or empty. Pointer; length via hz_win_info_len.
+#[no_mangle]
+pub extern "C" fn hz_dialog() -> *const u8 {
+    let s = m().win.as_ref().and_then(|w| w.gui.dialog.clone()).map_or(String::new(), |(t, c, k)| format!("{c}\n{t}\n{k}"));
+    unsafe { *WININFO.0.get() = s.into_bytes() };
+    unsafe { (*WININFO.0.get()).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_dialog_answer(r: u32) {
+    let mm = m();
+    if let Some(w) = mm.win.as_mut() {
+        w.gui.dialog_answer = Some(r);
+        mm.cpu.idle = false;
+    }
 }
 
 #[no_mangle]
@@ -772,7 +860,8 @@ pub extern "C" fn hz_win_info() -> *const u8 {
                 (None, Some(e)) => Some(format!("the program crashed: {e:?} at rip {:#x}", mm.cpu.rip)),
             };
             format!(
-                "{{\"loaded\":true,\"level\":{},\"imports\":{},\"missing\":[{}],\"exit_code\":{},\"error\":{}}}",
+                "{{\"loaded\":true,\"provided\":{},\"level\":{},\"imports\":{},\"missing\":[{}],\"exit_code\":{},\"error\":{}}}",
+                win::PROVIDED_LEVEL,
                 w.needed_level(),
                 w.imports.len(),
                 missing.join(","),
