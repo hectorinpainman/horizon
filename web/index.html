@@ -53,7 +53,9 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-o
 .dlgbtns button{background:#c0c0c0;color:#000;border:2px solid #fff;border-right-color:#404040;border-bottom-color:#404040;border-radius:0;min-width:80px}
 #fb{touch-action:none;display:block;width:100%;aspect-ratio:8/5;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
 #gpu{display:block;width:100%;aspect-ratio:8/5;background:#000;border-radius:8px;margin-bottom:10px}
-#fb[hidden],#gpu[hidden]{display:none}
+#gl{touch-action:none;display:block;width:100%;image-rendering:pixelated;background:#000;border-radius:8px;margin-bottom:10px}
+#fb[hidden],#gpu[hidden],#gl[hidden]{display:none}
+.screen.full #gl{border-radius:0;margin:0}
 .screen.full{position:fixed;inset:0;z-index:50;background:#000;display:flex;align-items:center;justify-content:center}
 .screen.full #fb{aspect-ratio:auto;border-radius:0;margin:0}
 #exitFull{display:none;position:absolute;top:8px;right:8px;z-index:2;opacity:.6}
@@ -88,6 +90,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
           <option value="win:files">Windows: files.exe (files, printf)</option>
           <option value="win:nbody">Windows: nbody.exe (floating point)</option>
           <option value="win:window">Windows: window.exe (level 2: windows, GDI, controls)</option>
+          <option value="win:gltri">Windows: gltri.exe (level 4: OpenGL 3.3 on WebGL2)</option>
           <option value="win:level2">Windows: level2.exe (message box)</option>
           <option value="fib">fib: Fibonacci 0–90</option>
           <option value="primes">primes: sieve to 1,000,000</option>
@@ -122,6 +125,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
       <h2 style="font-size:20px;margin-bottom:10px">Screen and console</h2>
       <div class="screen">
         <canvas id="fb" width="320" height="200" hidden></canvas>
+        <canvas id="gl" width="640" height="480" hidden></canvas>
         <button id="exitFull" aria-label="Leave fullscreen">Exit fullscreen</button>
         <div id="dlg" class="dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlgCap">
           <div class="dlgbox"><div class="dlgcap" id="dlgCap"></div><p id="dlgText"></p><div class="dlgbtns" id="dlgBtns"></div></div>
@@ -153,7 +157,8 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
 </section>
 
 <script type="module">
-import { loadCore, Machine, STATUS, REG_NAMES } from './horizon.js';
+import { loadCore, Machine, STATUS, REG_NAMES, setGLHandler } from './horizon.js';
+import { GLHost } from './glhost.js';
 import { snapshot, createRenderer } from './gpu.js';
 {
 const $ = id => document.getElementById(id);
@@ -172,6 +177,9 @@ const hex = v => '0x' + v.toString(16).padStart(16, '0');
 async function start() {
   try {
     ex = await loadCore('horizon_core.wasm');
+    glHost = new GLHost($('gl'), () => ex.memory.buffer);
+    window.hzGL = glHost;
+    setGLHandler(p => glHost.call(p));
     $('build').textContent = 'core: wasm loaded';
     for (const b of ['run', 'step']) $(b).disabled = false;
     await loadProgram();
@@ -262,7 +270,16 @@ async function getRenderer() {
   if (!renderer && !rendererBusy) rendererBusy = createRenderer($('gpu'), ex).then(r => (renderer = r));
   return rendererBusy;
 }
+let glHost = null, glSize = '';
+// a Windows program drawing with OpenGL: its WebGL canvas replaces the desktop
+function glShown() {
+  const on = isWin() && ex.hz_gl_window() !== 0;
+  const size = $('gl').width + 'x' + $('gl').height;
+  if ($('gl').hidden === on || size !== glSize) { $('gl').hidden = !on; $('fb').hidden = on; glSize = size; fitScreen(); }
+  return on;
+}
 function drawScreen() {
+  if (glShown()) return;
   const frames = Number(ex.hz_gpu_frames());
   if (frames > 0) {
     // HorizonGPU output replaces the plain framebuffer
@@ -291,8 +308,8 @@ const isWin = () => m && $('prog').value.startsWith('win');
 // Fullscreen: the browser's own where it exists (iPad, desktop), otherwise
 // the screen fills the window; the picture keeps its shape.
 function fitScreen() {
-  const c = $('fb');
-  if (!$('fb').parentElement.classList.contains('full')) { c.style.width = c.style.height = ''; return; }
+  const c = $('gl').hidden ? $('fb') : $('gl');
+  if (!c.parentElement.classList.contains('full')) { c.style.width = c.style.height = ''; return; }
   const s = Math.min(innerWidth / c.width, innerHeight / c.height);
   c.style.width = c.width * s + 'px'; c.style.height = c.height * s + 'px';
 }
@@ -329,6 +346,19 @@ for (const [type, fn] of [
   });
 }
 $('fb').addEventListener('contextmenu', e => { if (isWin()) e.preventDefault(); });
+// pointer on the OpenGL canvas: the window's client coordinates
+for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'pointermove']) {
+  $('gl').addEventListener(type, e => {
+    if (!isWin() || !running) return;
+    if (type === 'pointerdown') { ptrButtons |= e.button === 2 ? 2 : 1; $('gl').setPointerCapture(e.pointerId); }
+    if (type === 'pointerup') ptrButtons &= e.button === 2 ? ~2 : ~1;
+    if (type === 'pointercancel') ptrButtons = 0;
+    const c = $('gl'), r = c.getBoundingClientRect();
+    ex.hz_mouse_gl(Math.floor((e.clientX - r.left) * c.width / r.width), Math.floor((e.clientY - r.top) * c.height / r.height), ptrButtons);
+    e.preventDefault();
+  });
+}
+$('gl').addEventListener('contextmenu', e => { if (isWin()) e.preventDefault(); });
 const VK = { Enter: 13, Escape: 27, Backspace: 8, Tab: 9, ' ': 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Shift: 16, Control: 17, Alt: 18, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45 };
 function vkOf(e) {
   if (VK[e.key] !== undefined) return VK[e.key];

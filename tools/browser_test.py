@@ -35,6 +35,7 @@ def main(root):
         page.wait_for_function("window.__result !== undefined", timeout=180_000)
         r = page.evaluate("window.__result")
         gui = gui_check(browser, f"http://127.0.0.1:{server.server_port}/index.html")
+        glr = gl_check(browser, f"http://127.0.0.1:{server.server_port}/index.html")
         browser.close()
     server.shutdown()
     print(json.dumps(r, indent=2))
@@ -54,7 +55,8 @@ def main(root):
         ok = False
     print("browser renderers:", "ok" if ok else "FAILED")
     print("windows GUI in the page:", gui or "ok")
-    return 0 if ok and not gui else 1
+    print("windows OpenGL in the page:", glr or "ok")
+    return 0 if ok and not gui and not glr else 1
 
 
 def gui_check(browser, url):
@@ -92,6 +94,31 @@ def gui_check(browser, url):
         return f"FAIL: {str(e).splitlines()[0]}\n{shown}\npage errors: {errors[:5]}"
     out = page.text_content("#out")
     return None if "button clicked" in out and "WM_DESTROY" in out else f"FAIL: trace {out!r}"
+
+
+def gl_check(browser, url):
+    """Run gltri.exe (WGL + OpenGL 3.3 core) in the real page: opengl32.dll
+    comes from vendor/deps, the calls run on WebGL2, and the program reads
+    back a green triangle on blue."""
+    page = browser.new_page(viewport={"width": 1200, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    page.wait_for_function("!document.getElementById('run').disabled", timeout=60_000)
+    page.select_option("#prog", "win:gltri")
+    page.wait_for_function("document.getElementById('status').textContent.includes('Windows program loaded')")
+    page.click("#run")
+    try:
+        page.wait_for_function("document.getElementById('out').textContent.includes('middle')", timeout=30_000)
+    except Exception as e:
+        return f"FAIL: {str(e).splitlines()[0]}\nconsole: {page.text_content('#out')[-500:]}\ninfo: {page.text_content('#winInfo')}\nGL log: {page.evaluate('window.hzGL && window.hzGL.log')}\npage errors: {errors[:5]}"
+    out = page.text_content("#out")
+    want = "middle 0,255,0 corner 0,0,255 error 0"
+    if want not in out or "linked: 1" not in out:
+        return f"FAIL: output {out!r}, GL log {page.evaluate('window.hzGL.log')}"
+    if page.evaluate("document.getElementById('gl').hidden"):
+        return "FAIL: the OpenGL canvas is not shown"
+    return None
 
 
 if __name__ == "__main__":

@@ -12,12 +12,12 @@ rm -f runtime/hzrt.lib runtime/hzrt.pdb
 # published in web/vendor/deps and fetched only when a program imports them
 D=../web/vendor/deps
 base=0x190000000
-for dll in winmm dsound dinput8 xinput; do
+for dll in winmm dsound dinput8 xinput opengl32; do
     out=$dll; [ $dll = xinput ] && out=xinput1_4
     base=$(printf '0x%x' $((base + 0x1000000)))  # each its own address
     $ZIG cc -target x86_64-windows-gnu -O2 -shared -nostdlib -ffreestanding -fno-builtin \
         -fno-stack-protector -fno-stack-check -mno-stack-arg-probe \
-        deps/$dll.c -o $D/$out.dll -lkernel32 -lucrtbase -luser32 -Wl,--image-base=$base
+        deps/$dll.c -o $D/$out.dll -lkernel32 -lucrtbase -luser32 -lgdi32 -Wl,--image-base=$base
 done
 cp $D/xinput1_4.dll $D/xinput1_3.dll
 cp $D/xinput1_4.dll $D/xinput9_1_0.dll
@@ -30,7 +30,7 @@ $ZIG cc -target x86_64-windows-gnu -O2 -shared tests/game/bonus.c -o tests/game/
 rm -f tests/game/*.pdb tests/game/*.lib
 for t in tests/*.c; do
     [ -e "$t" ] || continue
-    $ZIG cc -target x86_64-windows-gnu -O2 "$t" -o "${t%.c}.exe" -luser32 -lgdi32 -lwinmm -ldsound -lddraw -ldinput8 -ldxguid -lxinput1_4
+    $ZIG cc -target x86_64-windows-gnu -O2 "$t" -o "${t%.c}.exe" -luser32 -lgdi32 -lwinmm -ldsound -lddraw -ldinput8 -ldxguid -lxinput1_4 -lopengl32
     rm -f "${t%.c}.pdb"
 done
 ls -l runtime/hzrt.dll tests/*.exe 2>/dev/null || true

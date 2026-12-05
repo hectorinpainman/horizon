@@ -345,6 +345,19 @@ impl Gui {
         }
     }
 
+    /// The window a device context draws into.
+    pub fn dc_window(&self, hdc: u32) -> Option<u32> {
+        match self.dcs.get(&hdc)?.target {
+            Target::Window(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Client area size of a window.
+    pub fn client_size_of(&self, hwnd: u32) -> Option<(i32, i32)> {
+        self.windows.get(&hwnd).map(|w| w.client_size())
+    }
+
     pub fn client_origin_pub(&self, hwnd: u32) -> (i32, i32) {
         self.client_origin(hwnd)
     }

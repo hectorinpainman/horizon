@@ -505,3 +505,27 @@ static void gui_init(void) {
     add_class("BUTTON", button_proc, 0, 0, 16);
     add_class("STATIC", static_proc, 0, 0, 16);
 }
+
+/* Pixel formats and SwapBuffers for OpenGL windows: one format (32-bit
+   RGBA, 24-bit depth, 8-bit stencil, double buffered); presenting asks the
+   host, which says how long to wait for the next frame (swap interval). */
+API int ChoosePixelFormat(HDC dc, const void *pfd) { (void)dc; (void)pfd; return 1; }
+API BOOL SetPixelFormat(HDC dc, int f, const void *pfd) { (void)dc; (void)pfd; return f == 1; }
+API int GetPixelFormat(HDC dc) { (void)dc; return 1; }
+API int DescribePixelFormat(HDC dc, int f, u32 n, void *out) {
+    (void)dc; (void)f;
+    if (out && n >= 40) {
+        u8 *p = out; memset(p, 0, 40);
+        *(u16 *)p = 40; *(u16 *)(p + 2) = 1;
+        *(u32 *)(p + 4) = 0x4 | 0x20 | 0x1; /* DRAW_TO_WINDOW | SUPPORT_OPENGL | DOUBLEBUFFER */
+        p[8] = 0; p[9] = 32;                 /* RGBA, 32 colour bits */
+        p[10] = 8; p[11] = 16; p[12] = 8; p[13] = 8; p[14] = 8; p[15] = 0; p[16] = 8; p[17] = 24;
+        p[23] = 24; p[24] = 8;               /* depth, stencil */
+    }
+    return 1;
+}
+API BOOL SwapBuffers(HDC dc) {
+    u64 wait_ns = hc(121, (u64)dc, 0, 0, 0);
+    if (wait_ns >= 1000000) Sleep((u32)(wait_ns / 1000000));
+    return 1;
+}

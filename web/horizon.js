@@ -6,9 +6,14 @@ export const STATUS = ['running', 'halted', 'page fault', 'invalid opcode', 'div
 export const WAITING = 6;
 export const REG_NAMES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
 
+// OpenGL calls from Windows programs go to whatever handler the page sets
+// (see glhost.js); without one they do nothing.
+let glHandler = () => 0;
+export function setGLHandler(f) { glHandler = f; }
+
 export async function loadCore(source) {
   const bytes = source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? source : await (await fetch(source)).arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const { instance } = await WebAssembly.instantiate(bytes, { horizon: { hz_gl: p => glHandler(p) } });
   return instance.exports;
 }
 

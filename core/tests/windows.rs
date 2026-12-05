@@ -10,6 +10,7 @@ pub fn deps(m: &mut Machine) {
         ("dsound.dll", include_bytes!("../../web/vendor/deps/dsound.dll")),
         ("dinput8.dll", include_bytes!("../../web/vendor/deps/dinput8.dll")),
         ("xinput1_4.dll", include_bytes!("../../web/vendor/deps/xinput1_4.dll")),
+        ("opengl32.dll", include_bytes!("../../web/vendor/deps/opengl32.dll")),
     ] {
         m.files.insert(format!("C:/Windows/System32/{n}"), d.to_vec());
     }
@@ -132,4 +133,18 @@ fn import_scan_lists_dlls_to_fetch() {
     let dlls = pe.import_dlls();
     assert!(dlls.contains(&"engine.dll".to_string()), "{dlls:?}");
     assert!(dlls.iter().any(|d| d == "kernel32.dll"));
+}
+
+#[test]
+fn opengl_calls_reach_the_backend() {
+    let (m, out) = run_exe(include_bytes!("../../win/tests/gltri.exe"));
+    let w = m.win.as_ref().unwrap();
+    assert!(out.starts_with("GL 3.3.0 HORIZON, GLSL 3.30\nlinked: 1\n"), "{}", report(&m, &out));
+    assert_eq!(w.exit_code, Some(0), "{}", report(&m, &out));
+    let log = w.gl.log.join("\n");
+    for want in ["attach(", "hzShaderSource(", "glBufferData(0x8892,0x18,0x0,0x88e4)", "glVertexAttribPointer(0x0,0x2,0x1406,0x0,0x8,0x0)", "glDrawArrays(0x4,0x0,0x3)", "glReadPixels(", "present("] {
+        assert!(log.contains(want), "missing {want} in\n{log}");
+    }
+    assert_eq!(w.gl_frames, 3);
+    assert!(w.gl_window.is_some());
 }

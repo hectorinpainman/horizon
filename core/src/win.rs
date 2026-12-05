@@ -147,6 +147,12 @@ pub struct WinProcess {
     objects: BTreeMap<u32, Kobj>,
     next_object: u32,
     pub audio: crate::audio::Audio,
+    /// OpenGL: the window it presents to, frames shown, swap interval.
+    pub gl: crate::gl::Recorder,
+    pub gl_window: Option<u32>,
+    pub gl_frames: u64,
+    gl_interval: u64,
+    gl_last: u64,
     /// Game controllers (XInput layout), set by the page.
     pub pads: [Pad; 4],
     /// TLS template of the program: (start, length, zero fill).
@@ -658,6 +664,11 @@ impl WinProcess {
             tls: None,
             pads: [Pad::default(); 4],
             audio: Default::default(),
+            gl: Default::default(),
+            gl_window: None,
+            gl_frames: 0,
+            gl_interval: 1,
+            gl_last: 0,
         };
         // file system: the program's folder at C:/Games/<name>, a husk of
         // the usual Windows directories and files around it
@@ -1024,6 +1035,82 @@ impl WinProcess {
             HC_FSIZE => self.files.get(a as usize).and_then(|f| f.as_ref()).map_or(u64::MAX, |f| f.data.len() as u64),
             HC_CMDLINE => ARGS,
             100..=110 => return self.fs_call(n, [a, b, c, d], cpu, mem),
+            120 => {
+                // an OpenGL call: copy the memory it uses, run it, copy results back
+                let Some(raw) = self.read(mem, a, 208) else { return self.ret(cpu, 0) };
+                let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+                let (id, n) = (w(0) & 0xffff_ffff, w(0) >> 32);
+                let tail = u64::from_le_bytes(raw[200..208].try_into().unwrap());
+                let (dir, nb) = (tail & 0xffff_ffff, (tail >> 32).min(4) as usize);
+                let mut blobs: Vec<Vec<u8>> = Vec::new();
+                let mut pk = [0u64; crate::gl::PACKET_WORDS];
+                pk[0] = id;
+                pk[1] = n.min(16);
+                for i in 0..16 {
+                    pk[2 + i] = w(1 + i);
+                }
+                for k in 0..nb {
+                    let (ptr, len) = (w(17 + k), w(21 + k).min(256 << 20));
+                    let data = if ptr == 0 || len == 0 {
+                        Vec::new()
+                    } else if dir >> k & 1 == 0 {
+                        self.read(mem, ptr, len as usize).unwrap_or_else(|| vec![0; len as usize])
+                    } else {
+                        vec![0; len as usize]
+                    };
+                    blobs.push(data);
+                }
+                for (k, b) in blobs.iter().enumerate() {
+                    pk[18 + k] = if b.is_empty() { 0 } else { b.as_ptr() as u64 };
+                    pk[22 + k] = b.len() as u64;
+                }
+                pk[26] = dir;
+                pk[27] = nb as u64;
+                let r = crate::gl::call(&pk, &mut self.gl);
+                for k in 0..nb {
+                    if dir >> k & 1 != 0 && !blobs[k].is_empty() {
+                        self.write(mem, w(17 + k), &blobs[k]);
+                    }
+                }
+                r
+            }
+            121 => {
+                // SwapBuffers(hdc): present, then say how long to wait (ns)
+                let now = self.now(cpu.icount);
+                let hwnd = self.gui.dc_window(a as u32).or(self.gl_window);
+                let (cw, ch) = hwnd.and_then(|h| self.gui.client_size_of(h)).unwrap_or((0, 0));
+                let mut pk = [0u64; crate::gl::PACKET_WORDS];
+                pk[0] = crate::gl::OP_PRESENT;
+                pk[1] = 2;
+                pk[2] = cw as u64;
+                pk[3] = ch as u64;
+                crate::gl::call(&pk, &mut self.gl);
+                self.gl_frames += 1;
+                if self.gl_interval == 0 {
+                    0
+                } else {
+                    let frame = 16_666_667 * self.gl_interval;
+                    let next = self.gl_last.saturating_add(frame).max(now);
+                    self.gl_last = next;
+                    next - now
+                }
+            }
+            122 => {
+                // wglMakeCurrent(hdc): the window GL draws into
+                self.gl_window = self.gui.dc_window(a as u32);
+                let (cw, ch) = self.gl_window.and_then(|h| self.gui.client_size_of(h)).unwrap_or((0, 0));
+                let mut pk = [0u64; crate::gl::PACKET_WORDS];
+                pk[0] = crate::gl::OP_ATTACH;
+                pk[1] = 2;
+                pk[2] = cw as u64;
+                pk[3] = ch as u64;
+                crate::gl::call(&pk, &mut self.gl);
+                1
+            }
+            123 => {
+                self.gl_interval = a.min(4);
+                1
+            }
             HC_MATH => {
                 let (x, y) = (f64::from_bits(b), f64::from_bits(c));
                 let v = match a {

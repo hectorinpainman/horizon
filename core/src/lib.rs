@@ -16,6 +16,8 @@ pub mod cpu;
 pub mod devices;
 pub mod font;
 pub mod gpu;
+pub mod gl;
+pub mod glnames;
 pub mod gui;
 pub mod jit;
 pub mod memory;
@@ -743,6 +745,23 @@ pub extern "C" fn hz_fb_h() -> u32 {
 #[no_mangle]
 pub extern "C" fn hz_mouse(x: i32, y: i32, buttons: u32) {
     m().mouse(x, y, buttons);
+}
+
+/// The window OpenGL presents to (0: none yet): the page shows its WebGL
+/// canvas instead of the desktop while this is set.
+#[no_mangle]
+pub extern "C" fn hz_gl_window() -> u32 {
+    m().win.as_ref().filter(|w| w.gl_frames > 0).and_then(|w| w.gl_window).unwrap_or(0)
+}
+
+/// Pointer on the OpenGL canvas, in the window's client coordinates.
+#[no_mangle]
+pub extern "C" fn hz_mouse_gl(x: i32, y: i32, buttons: u32) {
+    let m = m();
+    let Some(w) = m.win.as_ref() else { return };
+    let Some(h) = w.gl_window else { return };
+    let (ox, oy) = w.gui.client_origin_pub(h);
+    m.mouse(ox + x, oy + y, buttons);
 }
 
 /// Take the mixed audio due so far (44.1 kHz stereo i16) for the page;
