@@ -34,6 +34,7 @@ def main(root):
         page.goto(url)
         page.wait_for_function("window.__result !== undefined", timeout=180_000)
         r = page.evaluate("window.__result")
+        gui = gui_check(browser, f"http://127.0.0.1:{server.server_port}/index.html")
         browser.close()
     server.shutdown()
     print(json.dumps(r, indent=2))
@@ -52,7 +53,38 @@ def main(root):
         print("FAIL: WebGPU does not match the software renderer")
         ok = False
     print("browser renderers:", "ok" if ok else "FAILED")
-    return 0 if ok else 1
+    print("windows GUI in the page:", gui or "ok")
+    return 0 if ok and not gui else 1
+
+
+def gui_check(browser, url):
+    """Run window.exe in the real page: click its button on the canvas,
+    answer the message box dialog, and expect exit code 7."""
+    page = browser.new_page(viewport={"width": 1200, "height": 1000})
+    page.goto(url)
+    page.wait_for_function("!document.getElementById('run').disabled", timeout=60_000)
+    page.select_option("#prog", "win:window")
+    page.wait_for_function("document.getElementById('status').textContent.includes('Windows program loaded')")
+    page.click("#run")
+    try:
+        page.wait_for_function("document.getElementById('status').textContent.includes('Use the mouse')", timeout=30_000)
+        page.wait_for_function("document.getElementById('out').textContent.includes('timer done')", timeout=30_000)
+        box = page.locator("#fb").bounding_box()
+        sx, sy = box["width"] / 800, box["height"] / 600
+        x, y = box["x"] + (102 + 70) * sx, box["y"] + (74 + 135) * sy
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.up()
+        page.wait_for_selector("#dlg:not([hidden])", timeout=10_000)
+        text = page.text_content("#dlgText")
+        if text != "You clicked the button":
+            return f"FAIL: dialog text {text!r}"
+        page.click("#dlgBtns button")
+        page.wait_for_function("document.getElementById('winInfo').textContent.includes('Exit code 7')", timeout=10_000)
+    except Exception as e:  # report what the page showed
+        return f"FAIL: {e}\nstatus: {page.text_content('#status')}\nconsole: {page.text_content('#out')[-500:]}"
+    out = page.text_content("#out")
+    return None if "button clicked" in out and "WM_DESTROY" in out else f"FAIL: trace {out!r}"
 
 
 if __name__ == "__main__":
