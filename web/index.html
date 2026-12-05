@@ -355,10 +355,22 @@ function showWinInfo(done) {
   const info = m.winInfo();
   if (!info.loaded) return;
   const parts = ['Windows compatibility level needed: ' + info.level + ' (HORIZON provides up to level ' + info.provided + ').'];
-  if (info.missing.length) parts.push('Not provided yet: ' + info.missing.slice(0, 8).join(', ') + (info.missing.length > 8 ? ' and ' + (info.missing.length - 8) + ' more.' : '.'));
+  if (info.missing.length) {
+    // grouped by DLL so it is clear what the program needs
+    const by = {};
+    for (const s of info.missing) { const d = s.split('!')[0]; by[d] = (by[d] || 0) + 1; }
+    parts.push('Not provided yet (' + info.missing.length + '): ' + Object.entries(by).sort((a, b) => b[1] - a[1]).map(([d, n]) => d + ' ×' + n).join(', ') + '.');
+    window.hzMissing = info.missing.join('\n');
+  }
   if (done && info.exit_code !== null) parts.push('Exit code ' + info.exit_code + '.');
   if (done && info.error) parts.push(info.error);
   $('winInfo').textContent = parts.join(' ');
+  if (info.missing.length) {
+    const b = document.createElement('button');
+    b.textContent = 'Copy the full list';
+    b.onclick = () => navigator.clipboard.writeText(window.hzMissing).then(() => b.textContent = 'Copied', () => b.textContent = 'Could not copy');
+    $('winInfo').append(' ', b);
+  }
 }
 let userFiles = {}, userPath = '';
 // Ask which program to start when a folder has several (reuses the dialog).
