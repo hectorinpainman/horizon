@@ -50,6 +50,12 @@ jobs:
           ls -lR dist
       - name: JIT correctness and speed (Node / V8)
         run: node web/test.mjs dist
+      - name: Keep the built site for debugging
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: dist
+          retention-days: 7
       - name: GPU renderers in headless Chromium (WebGL2, WebGPU vs software)
         run: |
           pip install -q playwright

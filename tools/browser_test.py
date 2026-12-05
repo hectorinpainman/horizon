@@ -61,6 +61,9 @@ def gui_check(browser, url):
     """Run window.exe in the real page: click its button on the canvas,
     answer the message box dialog, and expect exit code 7."""
     page = browser.new_page(viewport={"width": 1200, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
     page.goto(url)
     page.wait_for_function("!document.getElementById('run').disabled", timeout=60_000)
     page.select_option("#prog", "win:window")
@@ -81,8 +84,12 @@ def gui_check(browser, url):
             return f"FAIL: dialog text {text!r}"
         page.click("#dlgBtns button")
         page.wait_for_function("document.getElementById('winInfo').textContent.includes('Exit code 7')", timeout=10_000)
-    except Exception as e:  # report what the page showed
-        return f"FAIL: {e}\nstatus: {page.text_content('#status')}\nconsole: {page.text_content('#out')[-500:]}"
+    except Exception as e:  # report what the page showed, if it still answers
+        try:
+            shown = f"status: {page.text_content('#status', timeout=2000)}\nconsole: {page.text_content('#out', timeout=2000)[-500:]}"
+        except Exception:
+            shown = "the page stopped responding"
+        return f"FAIL: {str(e).splitlines()[0]}\n{shown}\npage errors: {errors[:5]}"
     out = page.text_content("#out")
     return None if "button clicked" in out and "WM_DESTROY" in out else f"FAIL: trace {out!r}"
 
