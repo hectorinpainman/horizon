@@ -7,6 +7,7 @@
 
 use super::*;
 
+#[derive(Clone)]
 pub struct Fpu {
     regs: [f64; 8],
     /// bit i set = physical register i is empty

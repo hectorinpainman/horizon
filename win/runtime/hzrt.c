@@ -546,7 +546,7 @@ API HANDLE CreateFileA(const char *name, u32 access, u32 share, void *sa, u32 di
     if (fd == ~0ull) { SetLastError(2); return (HANDLE)-1; }
     return H(fd);
 }
-API BOOL CloseHandle(HANDLE h) { if (FD(h) >= 3 && FD(h) < 0x10000) hc(HC_FCLOSE, FD(h), 0, 0, 0); return 1; }
+API BOOL CloseHandle(HANDLE h) { if (FD(h) >= 0x8000 && FD(h) < 0x10000000) return (BOOL)hc(80, FD(h), 0, 0, 0); if (FD(h) >= 3 && FD(h) < 0x8000) hc(HC_FCLOSE, FD(h), 0, 0, 0); return 1; }
 API u32 GetFileSize(HANDLE h, u32 *hi) { u64 s = hc(HC_FSIZE, FD(h), 0, 0, 0); if (hi) *hi = (u32)(s >> 32); return (u32)s; }
 API BOOL GetFileSizeEx(HANDLE h, i64 *s) { *s = (i64)hc(HC_FSIZE, FD(h), 0, 0, 0); return 1; }
 API u32 SetFilePointer(HANDLE h, long lo, long *hi, u32 m) {
@@ -665,7 +665,7 @@ API BOOL FreeLibrary(HANDLE h) { (void)h; return 1; }
 API BOOL DisableThreadLibraryCalls(HANDLE h) { (void)h; return 1; }
 
 API u32 GetCurrentProcessId(void) { return 4; }
-API u32 GetCurrentThreadId(void) { return 8; }
+API u32 GetCurrentThreadId(void) { return (u32)hc(83, 0, 0, 0, 0); }
 API HANDLE GetCurrentProcess(void) { return (HANDLE)-1; }
 API HANDLE GetCurrentThread(void) { return (HANDLE)-2; }
 API BOOL IsDebuggerPresent(void) { return 0; }
@@ -702,18 +702,6 @@ API BOOL FreeEnvironmentStringsW(u16 *e) { (void)e; return 1; }
 API char *getenv(const char *n) { (void)n; return NULL; }
 
 /* ------------------------------------------------------------ KERNEL32: threads (single-threaded) */
-API void InitializeCriticalSection(void *c) { (void)c; }
-API BOOL InitializeCriticalSectionAndSpinCount(void *c, u32 s) { (void)c; (void)s; return 1; }
-API BOOL InitializeCriticalSectionEx(void *c, u32 s, u32 f) { (void)c; (void)s; (void)f; return 1; }
-API void EnterCriticalSection(void *c) { (void)c; }
-API BOOL TryEnterCriticalSection(void *c) { (void)c; return 1; }
-API void LeaveCriticalSection(void *c) { (void)c; }
-API void DeleteCriticalSection(void *c) { (void)c; }
-API void InitializeSRWLock(void *l) { (void)l; }
-API void AcquireSRWLockExclusive(void *l) { (void)l; }
-API void ReleaseSRWLockExclusive(void *l) { (void)l; }
-API void AcquireSRWLockShared(void *l) { (void)l; }
-API void ReleaseSRWLockShared(void *l) { (void)l; }
 API BOOL InitOnceExecuteOnce(u64 *once, BOOL (*f)(void *, void *, void **), void *p, void **ctx) {
     if (!*once) { *once = 1; return f(once, p, ctx); }
     return 1;
@@ -727,17 +715,62 @@ API u32 FlsAlloc(void *cb) { (void)cb; return TlsAlloc(); }
 API BOOL FlsFree(u32 i) { return TlsFree(i); }
 API void *FlsGetValue(u32 i) { return TlsGetValue(i); }
 API BOOL FlsSetValue(u32 i, void *v) { return TlsSetValue(i, v); }
-API HANDLE CreateEventA(void *a, BOOL m, BOOL s, const char *n) { (void)a; (void)m; (void)s; (void)n; return (HANDLE)0x5000; }
-API BOOL SetEvent(HANDLE h) { (void)h; return 1; }
-API BOOL ResetEvent(HANDLE h) { (void)h; return 1; }
-API u32 WaitForSingleObject(HANDLE h, u32 ms) { (void)h; (void)ms; return 0; }
-API long InterlockedIncrement(long volatile *p) { return ++*p; }
-API long InterlockedDecrement(long volatile *p) { return --*p; }
-API long InterlockedExchange(long volatile *p, long v) { long o = *p; *p = v; return o; }
-API long InterlockedCompareExchange(long volatile *p, long v, long c) { long o = *p; if (o == c) *p = v; return o; }
 
 /* ------------------------------------------------------------ level 2: USER32 and GDI32 */
 #include "gui.c"
 
 /* Called by the loader before the program starts. */
 API BOOL __stdcall DllMainCRTStartup(HANDLE h, u32 reason, void *r) { (void)h; (void)r; if (reason == 1) gui_init(); return 1; }
+
+/* ---- Level 3: threads and synchronisation (host scheduler) ---- */
+typedef u32 (*THREAD_START)(void *);
+API HANDLE CreateThread(void *sa, size_t stack, THREAD_START f, void *p, u32 flags, u32 *id) {
+    (void)sa; u64 r = hc(70, (u64)f, (u64)p, flags, stack ? stack : (1 << 20));
+    if (id) *id = (u32)(r >> 32);
+    return (HANDLE)(r & 0xffffffff);
+}
+API size_t _beginthreadex(void *sa, unsigned stack, THREAD_START f, void *p, unsigned flags, unsigned *id) { return (size_t)CreateThread(sa, stack, f, p, flags, id); }
+API void ExitThread(u32 code) { hc(71, code, 0, 0, 0); for (;;) {} }
+API u32 WaitForMultipleObjects(u32 n, HANDLE *h, BOOL all, u32 ms) {
+    u64 hs[64]; if (n > 64) n = 64; for (u32 i = 0; i < n; i++) hs[i] = (u64)h[i];
+    return (u32)hc(72, (u64)hs, n, all, ms);
+}
+API u32 WaitForSingleObject(HANDLE h, u32 ms) { return WaitForMultipleObjects(1, &h, 0, ms); }
+API u32 WaitForSingleObjectEx(HANDLE h, u32 ms, BOOL a) { (void)a; return WaitForSingleObject(h, ms); }
+API HANDLE CreateEventA(void *a, BOOL m, BOOL s, const char *n) { (void)a; (void)n; return (HANDLE)hc(73, m, s, 0, 0); }
+API HANDLE CreateEventW(void *a, BOOL m, BOOL s, const void *n) { (void)a; (void)n; return (HANDLE)hc(73, m, s, 0, 0); }
+API BOOL SetEvent(HANDLE h) { return (BOOL)hc(74, (u64)h, 0, 0, 0); }
+API BOOL ResetEvent(HANDLE h) { return (BOOL)hc(75, (u64)h, 0, 0, 0); }
+API HANDLE CreateMutexA(void *a, BOOL own, const char *n) { (void)a; (void)n; return (HANDLE)hc(76, own, 0, 0, 0); }
+API HANDLE CreateMutexW(void *a, BOOL own, const void *n) { (void)a; (void)n; return (HANDLE)hc(76, own, 0, 0, 0); }
+API BOOL ReleaseMutex(HANDLE h) { return (BOOL)hc(77, (u64)h, 0, 0, 0); }
+API HANDLE CreateSemaphoreA(void *a, long init, long max, const char *n) { (void)a; (void)n; return (HANDLE)hc(78, init, max, 0, 0); }
+API HANDLE CreateSemaphoreW(void *a, long init, long max, const void *n) { (void)a; (void)n; return (HANDLE)hc(78, init, max, 0, 0); }
+API BOOL ReleaseSemaphore(HANDLE h, long n, long *prev) { return (BOOL)hc(79, (u64)h, n, (u64)prev, 0); }
+API BOOL SwitchToThread(void) { hc(81, 0, 0, 0, 0); return 1; }
+API u32 ResumeThread(HANDLE h) { return (u32)hc(84, (u64)h, 0, 0, 0); }
+API u32 SuspendThread(HANDLE h) { return (u32)hc(85, (u64)h, 0, 0, 0); }
+API BOOL GetExitCodeThread(HANDLE h, u32 *c) { u64 r = hc(86, (u64)h, 0, 0, 0); if (r == 0xffffffffu) return 0; *c = (u32)r; return 1; }
+API long InterlockedIncrement(long volatile *p) { return __sync_add_and_fetch(p, 1); }
+API long InterlockedDecrement(long volatile *p) { return __sync_sub_and_fetch(p, 1); }
+API long InterlockedExchange(long volatile *p, long v) { return __sync_lock_test_and_set(p, v); }
+API long InterlockedCompareExchange(long volatile *p, long v, long c) { return __sync_val_compare_and_swap(p, c, v); }
+/* CRITICAL_SECTION: RecursionCount at +12, OwningThread at +16 */
+typedef struct { void *dbg; long lock; long rec; volatile u64 owner; void *sem; u64 spin; } CS;
+API void InitializeCriticalSection(void *c) { memset(c, 0, sizeof(CS)); }
+API BOOL InitializeCriticalSectionAndSpinCount(void *c, u32 s) { (void)s; InitializeCriticalSection(c); return 1; }
+API BOOL InitializeCriticalSectionEx(void *c, u32 s, u32 f) { (void)s; (void)f; InitializeCriticalSection(c); return 1; }
+API BOOL TryEnterCriticalSection(void *v) {
+    CS *c = v; u64 me = GetCurrentThreadId();
+    if (c->owner == me) { c->rec++; return 1; }
+    if (__sync_bool_compare_and_swap(&c->owner, 0, me)) { c->rec = 1; return 1; }
+    return 0;
+}
+API void EnterCriticalSection(void *c) { while (!TryEnterCriticalSection(c)) hc(81, 0, 0, 0, 0); }
+API void LeaveCriticalSection(void *v) { CS *c = v; if (--c->rec == 0) __sync_lock_release(&c->owner); }
+API void DeleteCriticalSection(void *c) { (void)c; }
+API void InitializeSRWLock(void *l) { *(volatile u64 *)l = 0; }
+API void AcquireSRWLockExclusive(void *l) { while (!__sync_bool_compare_and_swap((volatile u64 *)l, 0, 1)) hc(81, 0, 0, 0, 0); }
+API void ReleaseSRWLockExclusive(void *l) { __sync_lock_release((volatile u64 *)l); }
+API void AcquireSRWLockShared(void *l) { AcquireSRWLockExclusive(l); }
+API void ReleaseSRWLockShared(void *l) { ReleaseSRWLockExclusive(l); }

@@ -45,6 +45,9 @@ pub const HC_DEBUG: u64 = 18;
 /// Level 2 (windows, messages, GDI): 32..=64, see `gui_call`.
 pub const HC_GUI_FIRST: u64 = 32;
 pub const HC_GDI: u64 = 64;
+/// Level 3 threads and kernel objects: 70..=86.
+pub const HC_CREATE_THREAD: u64 = 70;
+pub const HC_EXIT_THREAD: u64 = 71;
 
 const TEB: u64 = 0x7FFD_0000;
 const PEB: u64 = 0x7FFC_0000;
@@ -118,6 +121,76 @@ pub struct WinProcess {
     pub host_us: u64,
     /// Set by the wait hypercall: the CPU should idle until there is work.
     pub wait: bool,
+    /// Threads (level 3). `current` is the running one (None: all blocked).
+    pub threads: Vec<Thread>,
+    pub current: Option<usize>,
+    /// Instruction count at which the running thread is preempted.
+    pub slice_end: u64,
+    /// Set by hypercalls that block or yield: the machine reschedules.
+    pub resched: bool,
+    objects: BTreeMap<u32, Kobj>,
+    next_object: u32,
+    /// TLS template of the program: (start, length, zero fill).
+    tls: Option<(u64, u64, u64)>,
+}
+
+/// Instructions a thread runs before another ready thread gets a turn.
+pub const SLICE: u64 = 100_000;
+const THREAD_EXIT_STUB: u64 = STUBS + 0x800;
+pub const WAIT_TIMEOUT: u64 = 0x102;
+pub const STILL_ACTIVE: u64 = 259;
+
+#[derive(Clone)]
+pub struct Ctx {
+    regs: [u64; 16],
+    rip: u64,
+    rflags: u64,
+    xmm: [u128; 16],
+    mxcsr: u32,
+    fpu: crate::cpu::Fpu,
+    gs_base: u64,
+    fs_base: u64,
+}
+
+impl Ctx {
+    fn save(cpu: &Cpu) -> Ctx {
+        Ctx { regs: cpu.regs, rip: cpu.rip, rflags: cpu.rflags, xmm: cpu.xmm, mxcsr: cpu.mxcsr, fpu: cpu.fpu.clone(), gs_base: cpu.gs_base, fs_base: cpu.fs_base }
+    }
+    fn load(&self, cpu: &mut Cpu) {
+        cpu.regs = self.regs;
+        cpu.rip = self.rip;
+        cpu.rflags = self.rflags;
+        cpu.xmm = self.xmm;
+        cpu.mxcsr = self.mxcsr;
+        cpu.fpu = self.fpu.clone();
+        cpu.gs_base = self.gs_base;
+        cpu.fs_base = self.fs_base;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TState {
+    Ready,
+    /// waiting: objects (all or any), deadline (ns), or GUI messages
+    Blocked { handles: Vec<u32>, all: bool, deadline: Option<u64>, messages: bool },
+    Suspended,
+    Done(u32),
+}
+
+#[derive(Clone)]
+pub struct Thread {
+    pub id: u32,
+    pub handle: u32,
+    pub state: TState,
+    ctx: Ctx,
+}
+
+#[derive(Clone, Debug)]
+enum Kobj {
+    Event { manual: bool, set: bool },
+    Mutex { owner: u32, count: u32 },
+    Semaphore { count: i64, max: i64 },
+    Thread(usize),
 }
 
 /// Guest memory for GDI calls.
@@ -470,6 +543,13 @@ impl WinProcess {
             realtime: false,
             host_us: 0,
             wait: false,
+            threads: Vec::new(),
+            current: Some(0),
+            slice_end: u64::MAX,
+            resched: false,
+            objects: BTreeMap::new(),
+            next_object: 0x8000,
+            tls: None,
         };
         cpu.reset(0, 0);
         let pml4 = p.frame(mem)?;
@@ -525,6 +605,7 @@ impl WinProcess {
             let delta = p.image_base.wrapping_sub(pe.base);
             let (start, end, index, callbacks) = (start.wrapping_add(delta), end.wrapping_add(delta), index.wrapping_add(delta), callbacks.wrapping_add(delta));
             let len = end.saturating_sub(start).min(1 << 20);
+            p.tls = Some((start, len, zero));
             let block = p.alloc(cpu, mem, len + zero + 16)?;
             if let Some(tpl) = p.read(mem, start, len as usize) {
                 p.write(mem, block, &tpl);
@@ -566,6 +647,11 @@ impl WinProcess {
         code.extend((HC_EXIT as u32).to_le_bytes());
         code.extend([0x0f, 0x3f, 0xeb, 0xfe]); // hypercall ; jmp $
         p.write(mem, STUBS, &code);
+        // threads return here: mov ecx, eax ; mov eax, HC_EXIT_THREAD ; hypercall
+        let mut stub = vec![0x89, 0xc1, 0xb8];
+        stub.extend((HC_EXIT_THREAD as u32).to_le_bytes());
+        stub.extend([0x0f, 0x3f, 0xeb, 0xfe]);
+        p.write(mem, THREAD_EXIT_STUB, &stub);
 
         cpu.rip = STUBS;
         cpu.regs[4] = STACK_TOP - 8; // as if called: rsp = 8 mod 16
@@ -574,6 +660,8 @@ impl WinProcess {
         cpu.ss = 0x2b;
         cpu.rflags = 0x202;
         cpu.flush_tlb();
+        let h = p.new_object(Kobj::Thread(0));
+        p.threads.push(Thread { id: 8, handle: h, state: TState::Ready, ctx: Ctx::save(cpu) });
         Ok(p)
     }
 
@@ -676,9 +764,16 @@ impl WinProcess {
             }
             HC_CLOCK => self.now(cpu.icount),
             HC_SLEEP => {
-                self.sleep_ns += a.min(1 << 40) * 1_000_000;
+                // block this thread until the time has passed (0 = yield)
+                let now = self.now(cpu.icount);
+                if a == 0 {
+                    self.resched = true;
+                } else {
+                    self.block(cpu, Vec::new(), false, Some(now + a.min(1 << 40) * 1_000_000), false);
+                }
                 0
             }
+            70..=86 => return self.thread_call(n, [a, b, c, d], cpu, mem),
             HC_FOPEN => {
                 let Some(name) = self.cstr(mem, a, 1024) else { return self.ret(cpu, u64::MAX) };
                 let name = norm_path(&String::from_utf8_lossy(&name));
@@ -795,6 +890,267 @@ impl WinProcess {
         self.ret(cpu, r)
     }
 
+    fn new_object(&mut self, o: Kobj) -> u32 {
+        self.next_object += 4;
+        self.objects.insert(self.next_object, o);
+        self.next_object
+    }
+
+    fn tid(&self) -> u32 {
+        self.current.map_or(0, |i| self.threads[i].id)
+    }
+
+    /// Block the running thread; the machine will reschedule.
+    fn block(&mut self, cpu: &mut Cpu, handles: Vec<u32>, all: bool, deadline: Option<u64>, messages: bool) {
+        if let Some(i) = self.current {
+            self.threads[i].state = TState::Blocked { handles, all, deadline, messages };
+            let _ = cpu;
+        }
+        self.resched = true;
+    }
+
+    /// Is `h` signalled for thread `tid`? (No side effects.)
+    fn signalled(&self, h: u32, tid: u32) -> Option<bool> {
+        Some(match self.objects.get(&h)? {
+            Kobj::Event { set, .. } => *set,
+            Kobj::Mutex { owner, .. } => *owner == 0 || *owner == tid,
+            Kobj::Semaphore { count, .. } => *count > 0,
+            Kobj::Thread(i) => matches!(self.threads[*i].state, TState::Done(_)),
+        })
+    }
+
+    fn acquire(&mut self, h: u32, tid: u32) {
+        match self.objects.get_mut(&h) {
+            Some(Kobj::Event { manual: false, set }) => *set = false,
+            Some(Kobj::Mutex { owner, count }) => {
+                *owner = tid;
+                *count += 1;
+            }
+            Some(Kobj::Semaphore { count, .. }) => *count -= 1,
+            _ => {}
+        }
+    }
+
+    /// Try to satisfy a wait now: Some(result) with side effects applied.
+    fn try_wait(&mut self, handles: &[u32], all: bool, tid: u32) -> Option<u64> {
+        let sig: Vec<Option<bool>> = handles.iter().map(|&h| self.signalled(h, tid)).collect();
+        if sig.iter().any(|s| s.is_none()) {
+            return Some(u32::MAX as u64); // WAIT_FAILED: bad handle
+        }
+        if all {
+            if !handles.is_empty() && sig.iter().all(|s| *s == Some(true)) {
+                for &h in handles {
+                    self.acquire(h, tid);
+                }
+                return Some(0);
+            }
+            None
+        } else {
+            let k = sig.iter().position(|s| *s == Some(true))?;
+            self.acquire(handles[k], tid);
+            Some(k as u64)
+        }
+    }
+
+    /// Re-check blocked threads; returns true if any became ready.
+    pub fn wake(&mut self, now: u64) -> bool {
+        let mut woke = false;
+        for i in 0..self.threads.len() {
+            let TState::Blocked { handles, all, deadline, messages } = self.threads[i].state.clone() else { continue };
+            let tid = self.threads[i].id;
+            let result = if messages {
+                (self.gui.has_work(now) || self.gui.dialog_answer.is_some()).then_some(0)
+            } else if !handles.is_empty() {
+                self.try_wait(&handles, all, tid)
+            } else {
+                None
+            };
+            let result = result.or_else(|| deadline.filter(|&d| d <= now).map(|_| if handles.is_empty() { 0 } else { WAIT_TIMEOUT }));
+            if let Some(r) = result {
+                self.threads[i].ctx.regs[0] = r;
+                self.threads[i].state = TState::Ready;
+                woke = true;
+            }
+        }
+        woke
+    }
+
+    /// Earliest deadline of a blocked thread.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.threads.iter().filter_map(|t| match &t.state {
+            TState::Blocked { deadline, .. } => *deadline,
+            _ => None,
+        }).min()
+    }
+
+    /// Save the running thread and switch to the next ready one (round
+    /// robin). Returns false if no thread can run (the CPU should idle).
+    pub fn schedule(&mut self, cpu: &mut Cpu) -> bool {
+        let n = self.threads.len();
+        if let Some(i) = self.current {
+            // the running thread's registers live in the CPU
+            self.threads[i].ctx = Ctx::save(cpu);
+        }
+        let start = self.current.map_or(0, |i| i + 1);
+        let pick = (0..n).map(|k| (start + k) % n).find(|&k| self.threads[k].state == TState::Ready);
+        self.current = pick;
+        match pick {
+            Some(k) => {
+                self.threads[k].ctx.clone().load(cpu);
+                let ready = self.threads.iter().filter(|t| t.state == TState::Ready).count();
+                self.slice_end = if ready > 1 { cpu.icount + SLICE } else { u64::MAX };
+                true
+            }
+            None => {
+                self.slice_end = u64::MAX;
+                false
+            }
+        }
+    }
+
+    fn thread_call(&mut self, n: u64, a: [u64; 4], cpu: &mut Cpu, mem: &mut Memory) -> bool {
+        let tid = self.tid();
+        let now = self.now(cpu.icount);
+        let r: u64 = match n {
+            70 => {
+                // create(start, param, flags, stack size) -> handle | id << 32
+                let size = a[3].clamp(64 << 10, 16 << 20);
+                let Ok(stack) = self.alloc(cpu, mem, size) else { return self.ret(cpu, 0) };
+                let Ok(teb) = self.alloc(cpu, mem, 0x2000) else { return self.ret(cpu, 0) };
+                let id = 8 + 4 * self.threads.len() as u32;
+                let top = stack + size;
+                for (o, v) in [(0x08, top), (0x10, stack), (0x30, teb), (0x40, 4), (0x48, id as u64), (0x60, PEB)] {
+                    self.w64(mem, teb + o, v);
+                }
+                if let Some((start, len, zero)) = self.tls {
+                    if let (Ok(block), Ok(array)) = (self.alloc(cpu, mem, len + zero + 16), self.alloc(cpu, mem, 64)) {
+                        if let Some(tpl) = self.read(mem, start, len as usize) {
+                            self.write(mem, block, &tpl);
+                        }
+                        self.w64(mem, array, block);
+                        self.w64(mem, teb + 0x58, array);
+                    }
+                }
+                let rsp = top - 16 - 8;
+                self.w64(mem, rsp, THREAD_EXIT_STUB);
+                let mut ctx = Ctx::save(cpu);
+                ctx.regs = [0; 16];
+                ctx.regs[1] = a[1];
+                ctx.regs[4] = rsp;
+                ctx.rip = a[0];
+                ctx.rflags = 0x202;
+                ctx.xmm = [0; 16];
+                ctx.mxcsr = 0x1f80;
+                ctx.fpu = crate::cpu::Fpu::default();
+                ctx.gs_base = teb;
+                let idx = self.threads.len();
+                let h = self.new_object(Kobj::Thread(idx));
+                let state = if a[2] & 4 != 0 { TState::Suspended } else { TState::Ready };
+                self.threads.push(Thread { id, handle: h, state, ctx });
+                self.resched_if_multi();
+                h as u64 | (id as u64) << 32
+            }
+            71 => {
+                if let Some(i) = self.current {
+                    self.threads[i].state = TState::Done(a[0] as u32);
+                }
+                self.wake(now);
+                self.resched = true;
+                0
+            }
+            72 => {
+                // wait(handles*, n, all, timeout ms) -> index / WAIT_TIMEOUT
+                let k = (a[1] as usize).min(64);
+                let Some(raw) = self.read(mem, a[0], k * 8) else { return self.ret(cpu, u32::MAX as u64) };
+                let hs: Vec<u32> = raw.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as u32).collect();
+                match self.try_wait(&hs, a[2] != 0, tid) {
+                    Some(r) => r,
+                    None if a[3] == 0 => WAIT_TIMEOUT,
+                    None => {
+                        let deadline = (a[3] != u32::MAX as u64).then(|| now + a[3] * 1_000_000);
+                        self.block(cpu, hs, a[2] != 0, deadline, false);
+                        0 // replaced when the thread wakes
+                    }
+                }
+            }
+            73 => self.new_object(Kobj::Event { manual: a[0] != 0, set: a[1] != 0 }) as u64,
+            74 | 75 => match self.objects.get_mut(&(a[0] as u32)) {
+                Some(Kobj::Event { set, .. }) => {
+                    *set = n == 74;
+                    if n == 74 {
+                        self.wake(now);
+                        self.resched_if_multi();
+                    }
+                    1
+                }
+                _ => 0,
+            },
+            76 => self.new_object(Kobj::Mutex { owner: if a[0] != 0 { tid } else { 0 }, count: (a[0] != 0) as u32 }) as u64,
+            77 => match self.objects.get_mut(&(a[0] as u32)) {
+                Some(Kobj::Mutex { owner, count }) if *owner == tid && *count > 0 => {
+                    *count -= 1;
+                    if *count == 0 {
+                        *owner = 0;
+                        self.wake(now);
+                        self.resched_if_multi();
+                    }
+                    1
+                }
+                _ => 0,
+            },
+            78 => self.new_object(Kobj::Semaphore { count: a[0] as i64, max: (a[1] as i64).max(1) }) as u64,
+            79 => match self.objects.get_mut(&(a[0] as u32)) {
+                Some(Kobj::Semaphore { count, max }) if *count + (a[1] as i64) <= *max => {
+                    let prev = *count;
+                    *count += a[1] as i64;
+                    if a[2] != 0 {
+                        self.write(mem, a[2], &(prev as i32).to_le_bytes());
+                    }
+                    self.wake(now);
+                    self.resched_if_multi();
+                    1
+                }
+                _ => 0,
+            },
+            80 => self.objects.contains_key(&(a[0] as u32)) as u64, // handles stay valid (no reuse)
+            81 => {
+                self.resched = true;
+                0
+            }
+            83 => tid as u64,
+            84 | 85 => match self.objects.get(&(a[0] as u32)) {
+                Some(Kobj::Thread(i)) => {
+                    let i = *i;
+                    let was = self.threads[i].state == TState::Suspended;
+                    if n == 84 && was {
+                        self.threads[i].state = TState::Ready;
+                        self.resched_if_multi();
+                    } else if n == 85 && self.threads[i].state == TState::Ready && Some(i) != self.current {
+                        self.threads[i].state = TState::Suspended;
+                    }
+                    was as u64
+                }
+                _ => u32::MAX as u64,
+            },
+            86 => match self.objects.get(&(a[0] as u32)) {
+                Some(Kobj::Thread(i)) => match self.threads[*i].state {
+                    TState::Done(c) => c as u64,
+                    _ => STILL_ACTIVE,
+                },
+                _ => u32::MAX as u64,
+            },
+            _ => u64::MAX,
+        };
+        self.ret(cpu, r)
+    }
+
+    /// After a thread became ready: make sure preemption is on.
+    fn resched_if_multi(&mut self) {
+        if self.threads.iter().filter(|t| t.state == TState::Ready).count() > 1 && self.slice_end == u64::MAX {
+            self.slice_end = 0; // switch at the next check
+        }
+    }
+
     /// Current time in nanoseconds: virtual (instructions plus Sleep) or
     /// the host's wall clock.
     pub fn now(&self, icount: u64) -> u64 {
@@ -848,7 +1204,8 @@ impl WinProcess {
                 }
             }
             35 => {
-                self.wait = true;
+                // wait for a GUI message: block this thread
+                self.block(cpu, Vec::new(), false, None, true);
                 0
             }
             36 => {

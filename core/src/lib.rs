@@ -154,6 +154,16 @@ impl Machine {
     /// Advance devices and deliver pending interrupts. Returns false if the
     /// CPU is idle and only input can wake it.
     pub fn service(&mut self) -> bool {
+        // thread preemption (Windows level 3)
+        if let Some(w) = self.win.as_mut() {
+            if self.cpu.icount >= w.slice_end && !self.cpu.idle {
+                let now = w.now(self.cpu.icount);
+                w.wake(now);
+                if !w.schedule(&mut self.cpu) {
+                    self.cpu.idle = true;
+                }
+            }
+        }
         // fast path: nothing due (checked for every block, so keep it cheap)
         let d = &self.dev;
         if !self.cpu.idle
@@ -218,16 +228,24 @@ impl Machine {
             }
             if let Some(w) = self.win.as_mut() {
                 // a Windows program waiting for a message
+                // threads waiting: wake any whose wait is satisfied
                 let now = w.now(self.cpu.icount);
-                if w.gui.has_work(now) || w.gui.dialog_answer.is_some() {
+                if w.wake(now) && w.schedule(&mut self.cpu) {
                     self.cpu.idle = false;
                     return true;
                 }
                 if !w.realtime && w.gui.dialog.is_none() {
-                    if let Some(t) = w.gui.next_timer() {
+                    let t = match (w.gui.next_timer(), w.next_deadline()) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some(t) = t {
                         w.advance_to(self.cpu.icount, t);
-                        self.cpu.idle = false;
-                        return true;
+                        let now = w.now(self.cpu.icount);
+                        if w.wake(now) && w.schedule(&mut self.cpu) {
+                            self.cpu.idle = false;
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -265,6 +283,9 @@ impl Machine {
                 self.cpu.output = out;
                 if std::mem::take(&mut w.wait) {
                     self.cpu.idle = true; // wait for a message (see service)
+                }
+                if std::mem::take(&mut w.resched) && !w.schedule(&mut self.cpu) {
+                    self.cpu.idle = true; // every thread blocked (see service)
                 }
                 if !go_on {
                     self.last = Some(Exception::Halt);

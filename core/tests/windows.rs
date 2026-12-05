@@ -70,3 +70,8 @@ fn level_3_api_is_reported() {
     let e = w.error.as_deref().unwrap_or("");
     assert!(e.contains("WINMM.dll!timeGetTime") && e.contains("level 3") && e.contains("up to level 2"), "{e}");
 }
+
+#[test]
+fn threads_and_synchronisation() {
+    check(include_bytes!("../../win/tests/threads.exe"), include_str!("../../win/tests/threads.expected"));
+}
