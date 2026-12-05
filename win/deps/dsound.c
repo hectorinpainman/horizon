@@ -1,82 +1,7 @@
-/* Level 3 audio: winmm waveOut (plus timers) and DirectSound 8, on the
-   host mixer (hypercalls 93 open, 94 write, 95 finished buffer, 96 control). */
+#include "common.h"
 typedef struct { u16 tag, ch; u32 rate, bps; u16 align, bits, extra; } WFX;
-typedef struct WHDR { char *data; u32 len, rec; u64 user; u32 flags, loops; struct WHDR *next; u64 res; } WHDR;
-enum { WHDR_DONE = 1, WHDR_PREPARED = 2, WHDR_INQUEUE = 0x10 };
-enum { WOM_OPEN = 0x3BB, WOM_CLOSE = 0x3BC, WOM_DONE = 0x3BD };
-
-API u32 timeGetTime(void) { return GetTickCount(); }
-API u32 timeBeginPeriod(u32 p) { (void)p; return 0; }
-API u32 timeEndPeriod(u32 p) { (void)p; return 0; }
-API u32 timeGetDevCaps(u32 *c, u32 n) { if (n >= 8) { c[0] = 1; c[1] = 1000000; } return 0; }
-
-typedef struct { u32 stream; u32 flags; u64 cb, inst; void *dev; } WaveOut;
-typedef void (*WAVECB)(void *, u32, u64, u64, u64);
-static void wave_notify(WaveOut *w, u32 msg, u64 p1) {
-    u32 kind = w->flags & 0x70000;
-    if (kind == 0x30000 && w->cb) ((WAVECB)w->cb)(w, msg, w->inst, p1, 0);
-    else if (kind == 0x50000 && w->cb) SetEvent((HANDLE)w->cb);
-    else if (kind == 0x10000 && w->cb) PostMessageA((HWND)w->cb, msg, (u64)w, p1);
-}
-/* one thread per device: waits for finished buffers and reports them */
-static u32 wave_thread(void *p) {
-    WaveOut *w = p;
-    for (;;) {
-        u64 t = hc(95, w->stream, 0, 0, 0);
-        if (t == ~0ull) break;
-        if (!t) continue;
-        WHDR *h = (WHDR *)t;
-        h->flags = (h->flags & ~WHDR_INQUEUE) | WHDR_DONE;
-        wave_notify(w, WOM_DONE, t);
-    }
-    wave_notify(w, WOM_CLOSE, 0);
-    free(w);
-    return 0;
-}
-API u32 waveOutGetNumDevs(void) { return 1; }
-API u32 waveOutGetDevCapsA(u64 id, u8 *c, u32 n) { (void)id; memset(c, 0, n); if (n >= 52) { memcpy(c + 8, "HORIZON audio", 14); *(u32 *)(c + 40) = 0xfff; *(u16 *)(c + 44) = 2; } return 0; }
-API u32 waveOutOpen(void **out, u32 dev, const WFX *f, u64 cb, u64 inst, u32 flags) {
-    (void)dev;
-    if (f->tag != 1 && f->tag != 0xFFFE) return 32; /* WAVERR_BADFORMAT */
-    if (f->bits != 8 && f->bits != 16) return 32;
-    if (flags & 1) return 0; /* WAVE_FORMAT_QUERY */
-    WaveOut *w = calloc(1, sizeof *w);
-    w->stream = (u32)hc(93, f->rate, f->ch, f->bits, 0);
-    w->flags = flags; w->cb = cb; w->inst = inst;
-    if (out) *out = w;
-    wave_notify(w, WOM_OPEN, 0);
-    CloseHandle(CreateThread(0, 64 << 10, wave_thread, w, 0, 0));
-    return 0;
-}
-API u32 waveOutPrepareHeader(void *w, WHDR *h, u32 n) { (void)w; (void)n; h->flags |= WHDR_PREPARED; h->flags &= ~WHDR_DONE; return 0; }
-API u32 waveOutUnprepareHeader(void *w, WHDR *h, u32 n) { (void)w; (void)n; if (h->flags & WHDR_INQUEUE) return 33; h->flags &= ~WHDR_PREPARED; return 0; }
-API u32 waveOutWrite(void *v, WHDR *h, u32 n) {
-    (void)n; WaveOut *w = v;
-    if (!(h->flags & WHDR_PREPARED)) return 34; /* WAVERR_UNPREPARED */
-    h->flags = (h->flags & ~WHDR_DONE) | WHDR_INQUEUE;
-    u32 loops = (h->flags & 4) ? (h->loops ? h->loops : 1) : 1;
-    for (u32 i = 1; i < loops; i++) hc(94, w->stream, (u64)h->data, h->len, 0);
-    hc(94, w->stream, (u64)h->data, h->len, (u64)h);
-    return 0;
-}
-API u32 waveOutReset(void *v) { hc(96, ((WaveOut *)v)->stream, 2, 0, 0); return 0; }
-API u32 waveOutClose(void *v) { hc(96, ((WaveOut *)v)->stream, 0, 0, 0); return 0; }
-API u32 waveOutPause(void *v) { (void)v; return 0; }
-API u32 waveOutRestart(void *v) { (void)v; return 0; }
-API u32 waveOutSetVolume(void *v, u32 vol) { if (v) hc(96, ((WaveOut *)v)->stream, 1, (vol & 0xffff) + 1, 0); return 0; }
-API u32 waveOutGetVolume(void *v, u32 *vol) { (void)v; *vol = 0xffffffff; return 0; }
-API u32 waveOutGetPosition(void *v, u32 *mmt, u32 n) {
-    (void)n; u64 f = hc(96, ((WaveOut *)v)->stream, 3, 0, 0);
-    if (mmt[0] == 2) mmt[1] = (u32)f; /* TIME_SAMPLES (at 44.1 kHz) */
-    else { mmt[0] = 4; mmt[1] = (u32)(f * 4); } /* TIME_BYTES */
-    return 0;
-}
-API BOOL PlaySoundA(const char *s, void *m, u32 f) { (void)s; (void)m; (void)f; return 0; }
-API BOOL sndPlaySoundA(const char *s, u32 f) { (void)s; (void)f; return 0; }
-
 /* ---- DirectSound 8: secondary buffers are rings the mixer thread feeds
    to the host as their play cursor moves on (10 ms steps). ---- */
-typedef long HRES;
 typedef struct DSBuf { void **vt; u32 refs, primary, stream, size, block, rate, bps; u8 *mem; volatile u32 play, playing, looping; u64 t0, sent; struct DSBuf *next; long vol; } DSBuf;
 typedef struct { void **vt; u32 refs; } DSObj;
 static DSBuf *ds_list;
@@ -193,22 +118,3 @@ API HRES DirectSoundCreate8(const void *guid, void **out, void *outer) {
 API HRES DirectSoundCreate(const void *g, void **o, void *u) { return DirectSoundCreate8(g, o, u); }
 API HRES DirectSoundEnumerateA(void *cb, void *ctx) { ((BOOL (*)(void *, const char *, const char *, void *))cb)(0, "HORIZON audio", "", ctx); return 0; }
 
-/* Recording (waveIn): no microphone is offered; programs see zero devices
-   and every open fails cleanly with "bad device". */
-API u32 waveInGetNumDevs(void) { return 0; }
-API u32 waveInGetDevCapsA(u64 id, void *c, u32 n) { (void)id; (void)c; (void)n; return 2; }
-API u32 waveInGetDevCapsW(u64 id, void *c, u32 n) { (void)id; (void)c; (void)n; return 2; }
-API u32 waveInOpen(void **h, u32 dev, const void *f, u64 cb, u64 inst, u32 fl) { (void)dev; (void)f; (void)cb; (void)inst; (void)fl; if (h) *h = 0; return 2; }
-API u32 waveInClose(void *h) { (void)h; return 5; }
-API u32 waveInPrepareHeader(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
-API u32 waveInUnprepareHeader(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
-API u32 waveInAddBuffer(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
-API u32 waveInStart(void *h) { (void)h; return 5; }
-API u32 waveInStop(void *h) { (void)h; return 5; }
-API u32 waveInReset(void *h) { (void)h; return 5; }
-API u32 waveInGetPosition(void *h, void *t, u32 n) { (void)h; (void)t; (void)n; return 5; }
-API u32 waveInGetID(void *h, u32 *id) { (void)h; (void)id; return 5; }
-API u32 waveInMessage(void *h, u32 m, u64 a, u64 b) { (void)h; (void)m; (void)a; (void)b; return 8; }
-API u32 waveOutGetDevCapsW(u64 id, u8 *c, u32 n) { (void)id; memset(c, 0, n); if (n >= 84) { const char *s = "HORIZON audio"; for (int i = 0; s[i]; i++) c[8 + 2 * i] = (u8)s[i]; *(u32 *)(c + 72) = 0xfff; *(u16 *)(c + 76) = 2; } return 0; }
-API u32 waveOutMessage(void *h, u32 m, u64 a, u64 b) { (void)h; (void)m; (void)a; (void)b; return 8; }
-API u32 waveOutGetID(void *h, u32 *id) { (void)h; if (id) *id = 0; return 0; }

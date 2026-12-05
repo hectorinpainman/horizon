@@ -8,6 +8,21 @@ $ZIG cc -target x86_64-windows-gnu -O2 -shared -nostdlib -ffreestanding -fno-bui
     -fno-stack-protector -fno-stack-check -mno-stack-arg-probe \
     runtime/hzrt.c -o runtime/hzrt.dll
 rm -f runtime/hzrt.lib runtime/hzrt.pdb
+# HORIZON's own versions of other system DLLs: not built into hzrt.dll but
+# published in web/vendor/deps and fetched only when a program imports them
+D=../web/vendor/deps
+base=0x190000000
+for dll in winmm dsound dinput8 xinput; do
+    out=$dll; [ $dll = xinput ] && out=xinput1_4
+    base=$(printf '0x%x' $((base + 0x1000000)))  # each its own address
+    $ZIG cc -target x86_64-windows-gnu -O2 -shared -nostdlib -ffreestanding -fno-builtin \
+        -fno-stack-protector -fno-stack-check -mno-stack-arg-probe \
+        deps/$dll.c -o $D/$out.dll -lkernel32 -lucrtbase -luser32 -Wl,--image-base=$base
+done
+cp $D/xinput1_4.dll $D/xinput1_3.dll
+cp $D/xinput1_4.dll $D/xinput9_1_0.dll
+cp $D/dinput8.dll $D/dinput.dll
+rm -f $D/*.lib $D/*.pdb
 # a program with its own DLL and a data file, as it would come in a folder
 $ZIG cc -target x86_64-windows-gnu -O2 -shared tests/game/engine.c -o tests/game/engine.dll -Wl,--out-implib,tests/game/engine.lib
 $ZIG cc -target x86_64-windows-gnu -O2 tests/game/game.c -o tests/game/game.exe tests/game/engine.lib -lshell32

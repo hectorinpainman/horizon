@@ -1,5 +1,11 @@
 # Dependency DLLs (fetched on demand)
 
+This folder holds HORIZON's own versions of system DLLs that only some
+programs need: `winmm`, `dsound`, `dinput8`/`dinput`, `xinput1_4`/`1_3`/
+`9_1_0`. They are built by `win/build.sh` from `win/deps/*.c` (original code;
+see `win/deps/WINMM-COMPATIBILITY.md`). Only kernel32, the C runtime, user32
+and gdi32 stay in the always-loaded `hzrt.dll`.
+
 When a Windows program starts, HORIZON reads which DLLs it imports (also
 delay-loaded ones). Each DLL that HORIZON does not provide itself and that is
 not in the program's own folder is fetched from here, only then, as

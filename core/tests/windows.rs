@@ -3,8 +3,21 @@
 
 use horizon_core::{Machine, HALTED};
 
+/// HORIZON's own system DLLs that the page fetches on demand (vendor/deps).
+pub fn deps(m: &mut Machine) {
+    for (n, d) in [
+        ("winmm.dll", &include_bytes!("../../web/vendor/deps/winmm.dll")[..]),
+        ("dsound.dll", include_bytes!("../../web/vendor/deps/dsound.dll")),
+        ("dinput8.dll", include_bytes!("../../web/vendor/deps/dinput8.dll")),
+        ("xinput1_4.dll", include_bytes!("../../web/vendor/deps/xinput1_4.dll")),
+    ] {
+        m.files.insert(format!("C:/Windows/System32/{n}"), d.to_vec());
+    }
+}
+
 pub fn run_exe(exe: &[u8]) -> (Machine, String) {
     let mut m = Machine::new(64 << 20);
+    deps(&mut m);
     m.start_windows(exe, "program.exe").unwrap();
     m.run(2_000_000_000);
     let out = String::from_utf8_lossy(&m.cpu.output).into_owned();
@@ -79,6 +92,7 @@ fn threads_and_synchronisation() {
 #[test]
 fn direct_input_and_xinput() {
     let mut m = Machine::new(64 << 20);
+    deps(&mut m);
     m.start_windows(include_bytes!("../../win/tests/input.exe"), "program.exe").unwrap();
     m.key_vk(0x41, true, 0);
     m.key_vk(0x25, true, 0);

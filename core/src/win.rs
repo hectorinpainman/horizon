@@ -67,7 +67,7 @@ pub const PROVIDED_LEVEL: u8 = 2;
 /// DLLs whose functions the HORIZON runtime provides (levels 1 and 2).
 pub fn served(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
-    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "dinput8.dll" | "dinput.dll" | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" | "winmm.dll" | "dsound.dll")
+    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll")
         || d.starts_with("api-ms-win-crt-")
         || d.starts_with("api-ms-win-core-")
 }
