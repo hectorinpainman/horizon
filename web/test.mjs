@@ -108,7 +108,7 @@ for (const name of ['hello', 'basics', 'files', 'nbody', 'level2', 'level3']) {
   const problems = [];
   if (a.out !== b.out || a.icount !== b.icount) problems.push('JIT and interpreter differ');
   if (expected !== null && a.out !== expected) problems.push('output differs from native: ' + JSON.stringify(a.out.slice(0, 200)));
-  if (name === 'level3' && !(a.info.error || '').includes('WINMM.dll!timeGetTime')) problems.push('level-3 API not reported');
+  if (name === 'level3' && !(a.info.error || '').includes('DDRAW.dll!DirectDrawCreate')) problems.push('level-3 API not reported');
   if (name !== 'level3' && a.info.error) problems.push(a.info.error);
   winRows.push({
     program: name + '.exe', level: a.info.level, instructions: Number(a.icount).toLocaleString('en'),
