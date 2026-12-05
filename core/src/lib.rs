@@ -736,6 +736,19 @@ pub extern "C" fn hz_mouse(x: i32, y: i32, buttons: u32) {
     m().mouse(x, y, buttons);
 }
 
+/// Game controller `i` for Windows programs (XInput layout; sticks as
+/// signed 16-bit, triggers 0..255). `connected` 0 unplugs it.
+#[no_mangle]
+pub extern "C" fn hz_pad(i: u32, connected: u32, buttons: u32, lt: u32, rt: u32, lx: i32, ly: i32, rx: i32, ry: i32) {
+    if let Some(w) = m().win.as_mut() {
+        if let Some(p) = w.pads.get_mut(i as usize) {
+            let n = win::Pad { connected: connected != 0, packet: p.packet, buttons: buttons as u16, lt: lt as u8, rt: rt as u8, lx: lx as i16, ly: ly as i16, rx: rx as i16, ry: ry as i16 };
+            let changed = (n.buttons, n.lt, n.rt, n.lx, n.ly, n.rx, n.ry) != (p.buttons, p.lt, p.rt, p.lx, p.ly, p.rx, p.ry);
+            *p = win::Pad { packet: p.packet + changed as u32, ..n };
+        }
+    }
+}
+
 /// Key for Windows programs: virtual-key code, 1 = down, character (0 if none).
 #[no_mangle]
 pub extern "C" fn hz_key_vk(vk: u32, down: u32, ch: u32) {

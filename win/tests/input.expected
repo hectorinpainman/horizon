@@ -1,0 +1,4 @@
+A 1 space 0 left 1 mouse 0 0 1
+pad 0: buttons 1001 lx -32768 ly 1200 rt 255
+pad 1: not connected
+[exit 0]

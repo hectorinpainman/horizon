@@ -67,7 +67,7 @@ pub const PROVIDED_LEVEL: u8 = 2;
 /// DLLs whose functions the HORIZON runtime provides (levels 1 and 2).
 fn served(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
-    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll")
+    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "dinput8.dll" | "dinput.dll" | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll")
         || d.starts_with("api-ms-win-crt-")
         || d.starts_with("api-ms-win-core-")
 }
@@ -78,9 +78,10 @@ pub fn level_of(dll: &str) -> u8 {
     let d = d.trim_end_matches(".dll");
     match d {
         "user32" | "gdi32" => 2,
+        "dinput8" | "dinput" | "xinput1_4" | "xinput1_3" | "xinput9_1_0" => 3,
         _ if served(dll) => 1,
         "comctl32" | "comdlg32" | "shell32" | "advapi32" | "ole32" | "oleaut32" | "shlwapi" | "version" | "imm32" => 2,
-        "ddraw" | "dsound" | "winmm" | "dinput" | "dinput8" | "xinput1_3" | "xinput1_4" | "xinput9_1_0" | "ws2_32" | "wsock32" | "d3d8" => 3,
+        "ddraw" | "dsound" | "winmm" | "ws2_32" | "wsock32" | "d3d8" => 3,
         "d3d9" | "d3dx9_43" | "opengl32" | "glu32" => 4,
         _ => 5,
     }
@@ -130,6 +131,8 @@ pub struct WinProcess {
     pub resched: bool,
     objects: BTreeMap<u32, Kobj>,
     next_object: u32,
+    /// Game controllers (XInput layout), set by the page.
+    pub pads: [Pad; 4],
     /// TLS template of the program: (start, length, zero fill).
     tls: Option<(u64, u64, u64)>,
 }
@@ -139,6 +142,19 @@ pub const SLICE: u64 = 100_000;
 const THREAD_EXIT_STUB: u64 = STUBS + 0x800;
 pub const WAIT_TIMEOUT: u64 = 0x102;
 pub const STILL_ACTIVE: u64 = 259;
+
+#[derive(Clone, Copy, Default)]
+pub struct Pad {
+    pub connected: bool,
+    pub packet: u32,
+    pub buttons: u16,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -550,6 +566,7 @@ impl WinProcess {
             objects: BTreeMap::new(),
             next_object: 0x8000,
             tls: None,
+            pads: [Pad::default(); 4],
         };
         cpu.reset(0, 0);
         let pml4 = p.frame(mem)?;
@@ -774,6 +791,44 @@ impl WinProcess {
                 0
             }
             70..=86 => return self.thread_call(n, [a, b, c, d], cpu, mem),
+            90 => {
+                // XInputGetState(index, XINPUT_STATE*): 1167 = not connected
+                let Some(p) = self.pads.get(a as usize).copied().filter(|p| p.connected) else { return self.ret(cpu, 1167) };
+                let mut s = Vec::with_capacity(16);
+                s.extend(p.packet.to_le_bytes());
+                s.extend(p.buttons.to_le_bytes());
+                s.extend([p.lt, p.rt]);
+                for v in [p.lx, p.ly, p.rx, p.ry] {
+                    s.extend(v.to_le_bytes());
+                }
+                self.write(mem, b, &s);
+                0
+            }
+            91 => {
+                // keyboard as 256 DirectInput (DIK) bytes
+                let g = &self.gui;
+                let mut k = [0u8; 256];
+                for vk in 0..256 {
+                    if g.keys[vk] {
+                        let d = crate::gui::vk_to_dik(vk as u32);
+                        if d != 0 {
+                            k[d as usize] = 0x80;
+                        }
+                    }
+                }
+                self.write(mem, a, &k);
+                0
+            }
+            92 => {
+                // mouse: x, y, buttons as three i32
+                let g = &self.gui;
+                let mut s = Vec::new();
+                for v in [g.mouse.0, g.mouse.1, g.buttons as i32] {
+                    s.extend(v.to_le_bytes());
+                }
+                self.write(mem, a, &s);
+                0
+            }
             HC_FOPEN => {
                 let Some(name) = self.cstr(mem, a, 1024) else { return self.ret(cpu, u64::MAX) };
                 let name = norm_path(&String::from_utf8_lossy(&name));

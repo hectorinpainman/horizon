@@ -335,6 +335,7 @@ $('run').onclick = async () => {
   let lastShow = t0;
   const loop = () => {
     if (!running) { render(); finish(m.status()); return; }
+    if (isWin()) m.pads();
     const st = m.run(12);
     const now = performance.now();
     if (now - lastShow > 100 || st !== 0) {

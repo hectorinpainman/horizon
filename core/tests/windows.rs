@@ -75,3 +75,17 @@ fn level_3_api_is_reported() {
 fn threads_and_synchronisation() {
     check(include_bytes!("../../win/tests/threads.exe"), include_str!("../../win/tests/threads.expected"));
 }
+
+#[test]
+fn direct_input_and_xinput() {
+    let mut m = Machine::new(64 << 20);
+    m.start_windows(include_bytes!("../../win/tests/input.exe"), "program.exe").unwrap();
+    m.key_vk(0x41, true, 0);
+    m.key_vk(0x25, true, 0);
+    m.mouse(10, 20, 1);
+    m.win.as_mut().unwrap().pads[0] = horizon_core::win::Pad { connected: true, buttons: 0x1001, rt: 255, lx: -32768, ly: 1200, ..Default::default() };
+    m.run(2_000_000_000);
+    let out = String::from_utf8_lossy(&m.cpu.output).into_owned();
+    let got = format!("{out}[exit {}]\n", m.win.as_ref().unwrap().exit_code.map_or(999, |c| c as i32));
+    assert_eq!(got, include_str!("../../win/tests/input.expected"), "{}", report(&m, &out));
+}

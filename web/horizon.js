@@ -62,6 +62,22 @@ export class Machine {
   /** Windows programs: mouse in desktop pixels, buttons 1 = left, 2 = right. */
   mouse(x, y, buttons) { this.ex.hz_mouse(x | 0, y | 0, buttons); }
   /** Windows programs: virtual-key code, down?, typed character code (0 if none). */
+  // Poll browser gamepads (standard mapping) into XInput layout.
+  pads() {
+    if (!navigator.getGamepads) return;
+    const B = [0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8];
+    const ax = v => Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+    const list = navigator.getGamepads();
+    for (let i = 0; i < 4; i++) {
+      const g = list[i];
+      if (!g) { this.ex.hz_pad(i, 0, 0, 0, 0, 0, 0, 0, 0); continue; }
+      let b = 0;
+      g.buttons.forEach((x, k) => { if (x.pressed && B[k]) b |= B[k]; });
+      const t = k => Math.round((g.buttons[k]?.value || 0) * 255);
+      const a = g.axes;
+      this.ex.hz_pad(i, 1, b, t(6), t(7), ax(a[0] || 0), ax(-(a[1] || 0)), ax(a[2] || 0), ax(-(a[3] || 0)));
+    }
+  }
   keyVk(vk, down, ch = 0) { this.ex.hz_key_vk(vk, down ? 1 : 0, ch); }
   /** Use wall-clock time for Windows timers and ask before answering message boxes. */
   realtime(on) { this.ex.hz_win_realtime(on ? 1 : 0); this.clock = on; }

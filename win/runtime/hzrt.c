@@ -718,6 +718,7 @@ API BOOL FlsSetValue(u32 i, void *v) { return TlsSetValue(i, v); }
 
 /* ------------------------------------------------------------ level 2: USER32 and GDI32 */
 #include "gui.c"
+#include "input.c"
 
 /* Called by the loader before the program starts. */
 API BOOL __stdcall DllMainCRTStartup(HANDLE h, u32 reason, void *r) { (void)h; (void)r; if (reason == 1) gui_init(); return 1; }
