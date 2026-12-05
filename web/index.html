@@ -103,7 +103,7 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
         <button class="go" id="run" disabled>Run</button>
         <button id="step" disabled>Step</button>
         <button id="stop" disabled>Stop</button>
-        <label class="file-btn">Run your own .exe<input type="file" id="exe" multiple></label>
+        <label class="file-btn">Open files<input type="file" id="exe" multiple></label>
         <label class="file-btn">Run a game folder<input type="file" id="folder" webkitdirectory multiple></label>
       </div>
       <div class="regs mono" id="regs"></div>
@@ -358,8 +358,24 @@ async function pickFiles(input) {
   $('status').textContent = 'Reading ' + list.length + ' files…';
   const files = {};
   for (const f of list) files[path(f)] = new Uint8Array(await f.arrayBuffer());
-  const exes = Object.keys(files).filter(p => p.toLowerCase().endsWith('.exe')).sort();
-  if (!exes.length) { $('status').textContent = 'No .exe found in what you picked.'; return; }
+  // programs are recognised by their contents (any name): a Windows PE
+  // file for x86-64 that is not a DLL
+  const kind = d => {
+    if (d.length < 64 || d[0] !== 0x4d || d[1] !== 0x5a) return null;
+    const pe = d[0x3c] | d[0x3d] << 8 | d[0x3e] << 16;
+    if (pe + 24 > d.length || d[pe] !== 0x50 || d[pe + 1] !== 0x45) return null;
+    if (d[pe + 23] & 0x20) return null; // DLL
+    return (d[pe + 4] | d[pe + 5] << 8) === 0x8664 ? 'x64' : 'other';
+  };
+  const all = Object.keys(files).sort();
+  const exes = all.filter(p => kind(files[p]) === 'x64');
+  const other = all.filter(p => kind(files[p]) === 'other');
+  if (!exes.length) {
+    $('status').textContent = other.length
+      ? 'Found ' + other.map(p => p.split('/').pop()).join(', ') + ', but only 64-bit Windows programs run so far (32-bit support is planned).'
+      : 'No Windows program found in what you picked (' + all.length + ' file' + (all.length === 1 ? '' : 's') + ').';
+    return;
+  }
   const pick = await chooseExe(exes);
   if (!pick) { $('status').textContent = 'Cancelled.'; return; }
   userFiles = files; userPath = pick;
