@@ -124,7 +124,7 @@ export class Machine {
     for (;;) {
       const gen = ex.hz_code_gen();
       if (gen !== this.gen) { this.gen = gen; this.fns = []; this.stats.flushes++; }
-      st = ex.hz_dispatch(1 << 20);
+      st = ex.hz_dispatch(1 << 18);
       if (st === 100) {
         this.stats.calls++;
         const r = this.fns[ex.hz_block_id()](Math.min(ex.hz_budget(), this.loopBudget));
@@ -138,7 +138,8 @@ export class Machine {
       } else if (st !== 0) {
         break;
       }
-      if ((++n & 63) === 0 && performance.now() > end) { st = ex.hz_status(); break; }
+      // check the clock after every interpreter slice, and every 64 block calls
+      if ((st === 0 || (++n & 63) === 0) && performance.now() > end) { st = ex.hz_status(); break; }
     }
     this.drain();
     return st;

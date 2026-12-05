@@ -7,12 +7,13 @@ use horizon_core::{Machine, HALTED, RUNNING, WAITING};
 const EXE: &[u8] = include_bytes!("../../win/tests/window.exe");
 
 fn settle(m: &mut Machine) -> u32 {
-    loop {
+    for _ in 0..200 {
         let st = m.run(50_000_000);
         if st != RUNNING {
             return st;
         }
     }
+    panic!("the program never settled (busy loop?)\n{}", out(m));
 }
 
 fn out(m: &Machine) -> String {
@@ -92,4 +93,32 @@ fn dragging_and_closing() {
     m.mouse(200 + 320 - 2 - 12, 60, 0);
     assert_eq!(settle(&mut m), HALTED, "{}", out(&m));
     assert!(out(&m).ends_with("WM_DESTROY\nexit 7\n"));
+}
+
+#[test]
+fn message_box_waits_for_an_answer() {
+    // as in the browser: the message box stays up until the host answers,
+    // and the machine idles meanwhile instead of spinning
+    let mut m = Machine::new(64 << 20);
+    m.start_windows(EXE, "window.exe").unwrap();
+    {
+        let w = m.win.as_mut().unwrap();
+        w.gui.auto_dialogs = false;
+    }
+    settle(&mut m);
+    let (cx, cy) = (102, 74);
+    m.mouse(cx + 70, cy + 135, 1);
+    m.mouse(cx + 70, cy + 135, 0);
+    assert_eq!(settle(&mut m), WAITING);
+    let before = m.cpu.icount;
+    assert_eq!(settle(&mut m), WAITING);
+    assert!(m.cpu.icount - before < 1000, "busy waiting: {} instructions", m.cpu.icount - before);
+    let d = m.win.as_ref().unwrap().gui.dialog.clone().expect("a pending message box");
+    assert_eq!((d.0.as_str(), d.1.as_str()), ("You clicked the button", "HORIZON"));
+    // the button was repainted while the box was up
+    assert_eq!(px(&mut m, cx + 25, cy + 145), 0xffc0_c0c0);
+    m.win.as_mut().unwrap().gui.dialog_answer = Some(1);
+    m.cpu.idle = false;
+    assert_eq!(settle(&mut m), HALTED, "{}", out(&m));
+    assert!(out(&m).ends_with("message box returned 1\nWM_DESTROY\nexit 7\n"));
 }

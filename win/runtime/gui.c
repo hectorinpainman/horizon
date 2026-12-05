@@ -283,7 +283,17 @@ API u32 RegisterWindowMessageW(const u16 *s) { (void)s; return RegisterWindowMes
 API int MessageBoxA(HWND h, const char *text, const char *cap, u32 type) {
     (void)h;
     u64 r;
-    while (!(r = hc(51, (u64)(text ? text : ""), (u64)(cap ? cap : "Error"), type, 0))) hc(35, 0, 0, 0, 0);
+    /* like Windows, keep handling other messages (painting, timers) while
+       the message box is up; WM_QUIT is put back for the caller's loop */
+    while (!(r = hc(51, (u64)(text ? text : ""), (u64)(cap ? cap : "Error"), type, 0))) {
+        MSG m;
+        if (hc(34, (u64)&m, 0, 1, 0)) {
+            if (m.message == WM_QUIT) { PostQuitMessage((int)m.wParam); hc(35, 0, 0, 0, 0); continue; }
+            DispatchMessageA(&m);
+        } else {
+            hc(35, 0, 0, 0, 0);
+        }
+    }
     return (int)r;
 }
 API int MessageBoxW(HWND h, const u16 *text, const u16 *cap, u32 type) {
