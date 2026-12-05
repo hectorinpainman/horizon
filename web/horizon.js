@@ -62,6 +62,22 @@ export class Machine {
   /** Windows programs: mouse in desktop pixels, buttons 1 = left, 2 = right. */
   mouse(x, y, buttons) { this.ex.hz_mouse(x | 0, y | 0, buttons); }
   /** Windows programs: virtual-key code, down?, typed character code (0 if none). */
+  // Play the host mixer's output (44.1 kHz stereo) with Web Audio.
+  audio() {
+    const n = this.ex.hz_audio_take();
+    if (!n) return;
+    try { this.ac ||= new AudioContext({ sampleRate: 44100 }); } catch { return; }
+    if (this.ac.state === 'suspended') this.ac.resume();
+    const pcm = new Int16Array(this.ex.memory.buffer, this.ex.hz_audio_ptr(), n * 2);
+    const buf = this.ac.createBuffer(2, n, 44100);
+    const l = buf.getChannelData(0), r = buf.getChannelData(1);
+    for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }
+    const src = this.ac.createBufferSource();
+    src.buffer = buf; src.connect(this.ac.destination);
+    const t = this.ac.currentTime;
+    if (!this.at || this.at < t + 0.02 || this.at > t + 0.5) this.at = t + 0.05;
+    src.start(this.at); this.at += n / 44100;
+  }
   // Poll browser gamepads (standard mapping) into XInput layout.
   pads() {
     if (!navigator.getGamepads) return;

@@ -67,7 +67,7 @@ pub const PROVIDED_LEVEL: u8 = 2;
 /// DLLs whose functions the HORIZON runtime provides (levels 1 and 2).
 fn served(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
-    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "dinput8.dll" | "dinput.dll" | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll")
+    matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "dinput8.dll" | "dinput.dll" | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" | "winmm.dll" | "dsound.dll")
         || d.starts_with("api-ms-win-crt-")
         || d.starts_with("api-ms-win-core-")
 }
@@ -78,10 +78,10 @@ pub fn level_of(dll: &str) -> u8 {
     let d = d.trim_end_matches(".dll");
     match d {
         "user32" | "gdi32" => 2,
-        "dinput8" | "dinput" | "xinput1_4" | "xinput1_3" | "xinput9_1_0" => 3,
+        "dinput8" | "dinput" | "xinput1_4" | "xinput1_3" | "xinput9_1_0" | "winmm" | "dsound" => 3,
         _ if served(dll) => 1,
         "comctl32" | "comdlg32" | "shell32" | "advapi32" | "ole32" | "oleaut32" | "shlwapi" | "version" | "imm32" => 2,
-        "ddraw" | "dsound" | "winmm" | "ws2_32" | "wsock32" | "d3d8" => 3,
+        "ddraw" | "ws2_32" | "wsock32" | "d3d8" => 3,
         "d3d9" | "d3dx9_43" | "opengl32" | "glu32" => 4,
         _ => 5,
     }
@@ -131,6 +131,7 @@ pub struct WinProcess {
     pub resched: bool,
     objects: BTreeMap<u32, Kobj>,
     next_object: u32,
+    pub audio: crate::audio::Audio,
     /// Game controllers (XInput layout), set by the page.
     pub pads: [Pad; 4],
     /// TLS template of the program: (start, length, zero fill).
@@ -567,6 +568,7 @@ impl WinProcess {
             next_object: 0x8000,
             tls: None,
             pads: [Pad::default(); 4],
+            audio: Default::default(),
         };
         cpu.reset(0, 0);
         let pml4 = p.frame(mem)?;
@@ -791,6 +793,28 @@ impl WinProcess {
                 0
             }
             70..=86 => return self.thread_call(n, [a, b, c, d], cpu, mem),
+            93 => self.audio.open(a as u32, b as u16, c as u16) as u64,
+            94 => {
+                // write(stream, pcm, len, tag)
+                let now = self.now(cpu.icount);
+                let pcm = self.read(mem, b, c.min(16 << 20) as usize).unwrap_or_default();
+                self.audio.write(a as u32, &pcm, d, now) as u64
+            }
+            95 => {
+                // next finished buffer of a stream; blocks the thread until one is
+                let now = self.now(cpu.icount);
+                match self.audio.done(a as u32, now) {
+                    Ok(tag) => tag,
+                    Err(ns) => {
+                        self.block(cpu, Vec::new(), false, Some(now + ns), false);
+                        0
+                    }
+                }
+            }
+            96 => {
+                let now = self.now(cpu.icount);
+                self.audio.control(a as u32, b, c, now)
+            }
             90 => {
                 // XInputGetState(index, XINPUT_STATE*): 1167 = not connected
                 let Some(p) = self.pads.get(a as usize).copied().filter(|p| p.connected) else { return self.ret(cpu, 1167) };

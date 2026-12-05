@@ -169,7 +169,7 @@ async function loadProgram() {
   $('winInfo').textContent = '';
   if (name.startsWith('win')) {
     bin = userExe || new Uint8Array(await (await fetch('win/' + name.slice(4) + '.exe')).arrayBuffer());
-    try { m.startWindows(bin); m.realtime(true); }
+    try { m.startWindows(bin); m.realtime(true); try { m.ac = new AudioContext({ sampleRate: 44100 }); } catch {} }
     catch (e) { $('status').textContent = 'Cannot run this program: ' + e.message; $('run').disabled = true; return; }
     $('run').disabled = false;
     showWinInfo();
@@ -337,6 +337,7 @@ $('run').onclick = async () => {
     if (!running) { render(); finish(m.status()); return; }
     if (isWin()) m.pads();
     const st = m.run(12);
+    if (isWin()) m.audio();
     const now = performance.now();
     if (now - lastShow > 100 || st !== 0) {
       $('mips').textContent = (Number(m.icount() - c0) / ((now - t0) / 1000) / 1e6).toFixed(1);

@@ -11,6 +11,7 @@
 //! The `extern "C"` functions at the bottom are the WebAssembly interface
 //! used by `web/`; they need no bindings generator.
 
+pub mod audio;
 pub mod cpu;
 pub mod devices;
 pub mod font;
@@ -33,6 +34,7 @@ pub struct Machine {
     pub last: Option<Exception>,
     /// Instruction counts at which interrupts were delivered (debug aid).
     pub irq_log: Vec<(u64, u8)>,
+    pub audio_out: Vec<i16>,
     /// A Windows program, when running in Windows mode.
     pub win: Option<Box<win::WinProcess>>,
     /// JIT dispatch: translated blocks by start address (id is the host's).
@@ -97,7 +99,8 @@ impl Machine {
     /// A machine using an existing CPU and memory (tests place them inside
     /// a WebAssembly memory so generated code can reach them).
     pub fn from_parts(cpu: Cpu, mem: Memory) -> Self {
-        Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(), win: None, blocks: Default::default(), hits: Default::default(), rejected: Default::default(), block_gen: u64::MAX, block_id: 0, hot: HOT, min_block: jit::MIN_BLOCK }
+        Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(),
+            audio_out: Vec::new(), win: None, blocks: Default::default(), hits: Default::default(), rejected: Default::default(), block_gen: u64::MAX, block_id: 0, hot: HOT, min_block: jit::MIN_BLOCK }
     }
 
     /// Firmware: load the file "kernel" from the disk to 1 MB and start it in
@@ -734,6 +737,25 @@ pub extern "C" fn hz_fb_h() -> u32 {
 #[no_mangle]
 pub extern "C" fn hz_mouse(x: i32, y: i32, buttons: u32) {
     m().mouse(x, y, buttons);
+}
+
+/// Take the mixed audio due so far (44.1 kHz stereo i16) for the page;
+/// returns the frame count, data at `hz_audio_ptr`.
+#[no_mangle]
+pub extern "C" fn hz_audio_take() -> u32 {
+    let m = m();
+    let icount = m.cpu.icount;
+    let Some(w) = m.win.as_mut() else { return 0 };
+    let now = w.now(icount);
+    w.audio.advance(now);
+    let frames: Vec<[i16; 2]> = w.audio.ring.drain(..).collect();
+    m.audio_out = frames.iter().flatten().copied().collect();
+    frames.len() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn hz_audio_ptr() -> *const i16 {
+    m().audio_out.as_ptr()
 }
 
 /// Game controller `i` for Windows programs (XInput layout; sticks as

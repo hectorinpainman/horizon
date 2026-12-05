@@ -65,10 +65,10 @@ fn message_box_runs_at_level_2() {
 fn level_3_api_is_reported() {
     let (m, out) = run_exe(include_bytes!("../../win/tests/level3.exe"));
     let w = m.win.as_ref().unwrap();
-    assert_eq!(out, "asking winmm for the time\n");
+    assert_eq!(out, "asking for DirectDraw\n");
     assert_eq!(w.needed_level(), 3);
     let e = w.error.as_deref().unwrap_or("");
-    assert!(e.contains("WINMM.dll!timeGetTime") && e.contains("level 3") && e.contains("up to level 2"), "{e}");
+    assert!(e.contains("DDRAW.dll!DirectDrawCreate") && e.contains("level 3") && e.contains("up to level 2"), "{e}");
 }
 
 #[test]
@@ -88,4 +88,12 @@ fn direct_input_and_xinput() {
     let out = String::from_utf8_lossy(&m.cpu.output).into_owned();
     let got = format!("{out}[exit {}]\n", m.win.as_ref().unwrap().exit_code.map_or(999, |c| c as i32));
     assert_eq!(got, include_str!("../../win/tests/input.expected"), "{}", report(&m, &out));
+}
+
+#[test]
+fn wave_out_and_direct_sound() {
+    let m = check(include_bytes!("../../win/tests/sound.exe"), include_str!("../../win/tests/sound.expected"));
+    // the DirectSound buffer (0x1010 at -6 dB) reached the mixer output
+    let ring = &m.win.as_ref().unwrap().audio.ring;
+    assert!(ring.iter().any(|f| f[0] > 0x700 && f[0] < 0x900), "{:?}", ring.iter().take(4).collect::<Vec<_>>());
 }

@@ -120,7 +120,7 @@ so each game only pays for the emulation it uses:
 | --- | --- |
 | 1 | Console programs: PE loader, process/thread basics, files, console I/O (provided) |
 | 2 | Simple windowed programs: windows, messages, GDI drawing, input, timers (provided) |
-| 3 | 2D games: DirectDraw / early Direct3D, sound, joystick |
+| 3 | 2D games: threads, DirectInput 8 + XInput (browser gamepads), waveOut + DirectSound (Web Audio) done; DirectDraw next |
 | 4 | 3D games: Direct3D 9-era graphics through HorizonGPU (WebGPU/WebGL2) |
 | 5 | Broad compatibility: DirectX 10/11-era APIs, more of the Win32 surface |
 

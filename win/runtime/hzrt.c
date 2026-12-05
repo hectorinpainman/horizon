@@ -775,3 +775,5 @@ API void AcquireSRWLockExclusive(void *l) { while (!__sync_bool_compare_and_swap
 API void ReleaseSRWLockExclusive(void *l) { __sync_lock_release((volatile u64 *)l); }
 API void AcquireSRWLockShared(void *l) { AcquireSRWLockExclusive(l); }
 API void ReleaseSRWLockShared(void *l) { ReleaseSRWLockExclusive(l); }
+
+#include "audio.c"
