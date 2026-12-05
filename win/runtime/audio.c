@@ -192,3 +192,23 @@ API HRES DirectSoundCreate8(const void *guid, void **out, void *outer) {
 }
 API HRES DirectSoundCreate(const void *g, void **o, void *u) { return DirectSoundCreate8(g, o, u); }
 API HRES DirectSoundEnumerateA(void *cb, void *ctx) { ((BOOL (*)(void *, const char *, const char *, void *))cb)(0, "HORIZON audio", "", ctx); return 0; }
+
+/* Recording (waveIn): no microphone is offered; programs see zero devices
+   and every open fails cleanly with "bad device". */
+API u32 waveInGetNumDevs(void) { return 0; }
+API u32 waveInGetDevCapsA(u64 id, void *c, u32 n) { (void)id; (void)c; (void)n; return 2; }
+API u32 waveInGetDevCapsW(u64 id, void *c, u32 n) { (void)id; (void)c; (void)n; return 2; }
+API u32 waveInOpen(void **h, u32 dev, const void *f, u64 cb, u64 inst, u32 fl) { (void)dev; (void)f; (void)cb; (void)inst; (void)fl; if (h) *h = 0; return 2; }
+API u32 waveInClose(void *h) { (void)h; return 5; }
+API u32 waveInPrepareHeader(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
+API u32 waveInUnprepareHeader(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
+API u32 waveInAddBuffer(void *h, void *w, u32 n) { (void)h; (void)w; (void)n; return 5; }
+API u32 waveInStart(void *h) { (void)h; return 5; }
+API u32 waveInStop(void *h) { (void)h; return 5; }
+API u32 waveInReset(void *h) { (void)h; return 5; }
+API u32 waveInGetPosition(void *h, void *t, u32 n) { (void)h; (void)t; (void)n; return 5; }
+API u32 waveInGetID(void *h, u32 *id) { (void)h; (void)id; return 5; }
+API u32 waveInMessage(void *h, u32 m, u64 a, u64 b) { (void)h; (void)m; (void)a; (void)b; return 8; }
+API u32 waveOutGetDevCapsW(u64 id, u8 *c, u32 n) { (void)id; memset(c, 0, n); if (n >= 84) { const char *s = "HORIZON audio"; for (int i = 0; s[i]; i++) c[8 + 2 * i] = (u8)s[i]; *(u32 *)(c + 72) = 0xfff; *(u16 *)(c + 76) = 2; } return 0; }
+API u32 waveOutMessage(void *h, u32 m, u64 a, u64 b) { (void)h; (void)m; (void)a; (void)b; return 8; }
+API u32 waveOutGetID(void *h, u32 *id) { (void)h; if (id) *id = 0; return 0; }
