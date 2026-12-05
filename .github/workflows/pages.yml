@@ -28,10 +28,13 @@ jobs:
         working-directory: programs
         run: for p in fib primes bench smc; do nasm -f bin $p.asm -o $p.bin; done
       - name: Build test OS and disk image
-        run: os/build.sh
+        run: |
+          chmod +x os/build.sh
+          os/build.sh
       - name: Build the Windows runtime and test programs (zig)
         run: |
           pip install -q ziglang==0.17.1
+          chmod +x win/build.sh
           win/build.sh
       - name: Test core
         working-directory: core
