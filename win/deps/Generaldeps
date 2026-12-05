@@ -1,5 +1,5 @@
 /* ============================================================================
- * balatro_deps.c — Complete HORIZON compatibility layer for Balatro (LÖVE / SDL2 / LuaJIT)
+ * generaldeps.c — Complete HORIZON compatibility layer. originally balatro_deps (LÖVE / SDL2 / LuaJIT)
  *
  * Encompasses all 279 unique missing imports reported across 21 DLLs:
  *   - Core / Runtime (merge into win/runtime/hzrt.c or export via DEF):
