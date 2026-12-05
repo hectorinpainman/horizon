@@ -377,6 +377,36 @@ function chooseExe(exes) {
     $('dlg').hidden = false;
   });
 }
+// Read a .zip (stored or deflated entries) with the browser's own
+// decompressor; returns { path: bytes }.
+async function unzip(z) {
+  const v = new DataView(z.buffer, z.byteOffset, z.byteLength);
+  let e = z.length - 22;
+  while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('not a zip file');
+  let n = v.getUint16(e + 10, true), p = v.getUint32(e + 16, true);
+  const out = {};
+  for (; n > 0; n--) {
+    if (v.getUint32(p, true) !== 0x02014b50) throw new Error('damaged zip');
+    const flags = v.getUint16(p + 8, true), method = v.getUint16(p + 10, true);
+    const csize = v.getUint32(p + 20, true), nlen = v.getUint16(p + 28, true);
+    const xlen = v.getUint16(p + 30, true), clen = v.getUint16(p + 32, true), lo = v.getUint32(p + 42, true);
+    const name = new TextDecoder('utf-8').decode(z.subarray(p + 46, p + 46 + nlen)).replace(/\\/g, '/');
+    p += 46 + nlen + xlen + clen;
+    if (name.endsWith('/') || flags & 1) continue; // folder, or encrypted
+    const start = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true);
+    const raw = z.subarray(start, start + csize);
+    if (method === 0) out[name] = raw.slice();
+    else if (method === 8) out[name] = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+  }
+  // a zip holding one top folder: use what is inside it
+  const tops = new Set(Object.keys(out).map(k => k.split('/')[0]));
+  if (tops.size === 1 && Object.keys(out).every(k => k.includes('/'))) {
+    const t = [...tops][0] + '/';
+    return Object.fromEntries(Object.entries(out).map(([k, d]) => [k.slice(t.length), d]));
+  }
+  return out;
+}
 async function pickFiles(input) {
   const list = [...input.files]; input.value = '';
   if (!list.length) return;
@@ -384,7 +414,17 @@ async function pickFiles(input) {
   const path = f => (f.webkitRelativePath ? f.webkitRelativePath.split('/').slice(1).join('/') : f.name) || f.name;
   $('status').textContent = 'Reading ' + list.length + ' files…';
   const files = {};
-  for (const f of list) files[path(f)] = new Uint8Array(await f.arrayBuffer());
+  for (const f of list) {
+    const d = new Uint8Array(await f.arrayBuffer());
+    if (d[0] === 0x50 && d[1] === 0x4b && d[2] === 3 && d[3] === 4) {
+      // a .zip: open it as a folder (beside the zip's own location)
+      $('status').textContent = 'Unpacking ' + f.name + '…';
+      try {
+        const dir = path(f).split('/').slice(0, -1).join('/');
+        for (const [k, v] of Object.entries(await unzip(d))) files[dir ? dir + '/' + k : k] = v;
+      } catch (e) { $('status').textContent = 'Could not open ' + f.name + ': ' + e.message; return; }
+    } else files[path(f)] = d;
+  }
   // programs are recognised by their contents (any name): a Windows PE
   // file for x86-64 that is not a DLL
   const kind = d => {
