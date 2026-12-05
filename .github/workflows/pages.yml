@@ -43,6 +43,7 @@ jobs:
         run: |
           mkdir -p dist/programs
           cp web/*.html web/*.js web/*.mjs dist/
+          cp -r web/vendor dist/
           cp core/target/wasm32-unknown-unknown/release/horizon_core.wasm dist/
           cp programs/*.bin dist/programs/
           mkdir -p dist/os && cp os/disk.img dist/os/
