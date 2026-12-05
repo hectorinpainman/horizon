@@ -407,6 +407,23 @@ async function unzip(z) {
   }
   return out;
 }
+// RAR and 7z: libarchive.js (MIT, in vendor/libarchive), loaded only when needed.
+async function unarchive(d) {
+  const { Archive } = await import('./vendor/libarchive/libarchive.js');
+  Archive.init({ workerUrl: new URL('./vendor/libarchive/worker-bundle.js', location.href).href });
+  const a = await Archive.open(new Blob([d]));
+  const out = {};
+  await a.extractFiles();
+  for (const { file, path } of await a.getFilesArray()) out[(path || '') + file.name] = new Uint8Array(await file.arrayBuffer());
+  const tops = new Set(Object.keys(out).map(k => k.split('/')[0]));
+  if (tops.size === 1 && Object.keys(out).every(k => k.includes('/'))) {
+    const t = [...tops][0] + '/';
+    return Object.fromEntries(Object.entries(out).map(([k, v]) => [k.slice(t.length), v]));
+  }
+  return out;
+}
+const isRar = d => d[0] === 0x52 && d[1] === 0x61 && d[2] === 0x72 && d[3] === 0x21 && d[4] === 0x1a && d[5] === 0x07;
+const is7z = d => d[0] === 0x37 && d[1] === 0x7a && d[2] === 0xbc && d[3] === 0xaf && d[4] === 0x27 && d[5] === 0x1c;
 async function pickFiles(input) {
   const list = [...input.files]; input.value = '';
   if (!list.length) return;
@@ -416,12 +433,13 @@ async function pickFiles(input) {
   const files = {};
   for (const f of list) {
     const d = new Uint8Array(await f.arrayBuffer());
-    if (d[0] === 0x50 && d[1] === 0x4b && d[2] === 3 && d[3] === 4) {
-      // a .zip: open it as a folder (beside the zip's own location)
+    const zip = d[0] === 0x50 && d[1] === 0x4b && d[2] === 3 && d[3] === 4;
+    if (zip || isRar(d) || is7z(d)) {
+      // an archive: open it as a folder (beside the archive's own location)
       $('status').textContent = 'Unpacking ' + f.name + '…';
       try {
         const dir = path(f).split('/').slice(0, -1).join('/');
-        for (const [k, v] of Object.entries(await unzip(d))) files[dir ? dir + '/' + k : k] = v;
+        for (const [k, v] of Object.entries(zip ? await unzip(d) : await unarchive(d))) files[dir ? dir + '/' + k : k] = v;
       } catch (e) { $('status').textContent = 'Could not open ' + f.name + ': ' + e.message; return; }
     } else files[path(f)] = d;
   }
