@@ -35,6 +35,9 @@ pub struct Machine {
     /// Instruction counts at which interrupts were delivered (debug aid).
     pub irq_log: Vec<(u64, u8)>,
     pub audio_out: Vec<i16>,
+    pub cmdline: String,
+    /// Files given to the next Windows program (its folder): path -> bytes.
+    pub files: std::collections::HashMap<String, Vec<u8>>,
     /// A Windows program, when running in Windows mode.
     pub win: Option<Box<win::WinProcess>>,
     /// JIT dispatch: translated blocks by start address (id is the host's).
@@ -100,7 +103,7 @@ impl Machine {
     /// a WebAssembly memory so generated code can reach them).
     pub fn from_parts(cpu: Cpu, mem: Memory) -> Self {
         Machine { cpu, mem, dev: Devices::default(), last: None, irq_log: Vec::new(),
-            audio_out: Vec::new(), win: None, blocks: Default::default(), hits: Default::default(), rejected: Default::default(), block_gen: u64::MAX, block_id: 0, hot: HOT, min_block: jit::MIN_BLOCK }
+            audio_out: Vec::new(), files: Default::default(), cmdline: String::new(), win: None, blocks: Default::default(), hits: Default::default(), rejected: Default::default(), block_gen: u64::MAX, block_id: 0, hot: HOT, min_block: jit::MIN_BLOCK }
     }
 
     /// Firmware: load the file "kernel" from the disk to 1 MB and start it in
@@ -270,7 +273,8 @@ impl Machine {
     pub fn start_windows(&mut self, exe: &[u8], cmdline: &str) -> Result<(), String> {
         self.dev = Devices::default();
         self.last = None;
-        let p = win::WinProcess::start(&mut self.cpu, &mut self.mem, exe, cmdline)?;
+        let files = std::mem::take(&mut self.files);
+        let p = win::WinProcess::start(&mut self.cpu, &mut self.mem, exe, cmdline, files)?;
         self.win = Some(Box::new(p));
         Ok(())
     }
@@ -870,11 +874,29 @@ pub extern "C" fn hz_net_note_len() -> u32 {
 /// Start the Windows program in the upload buffer (see `hz_disk_alloc`).
 /// The command line is the program's name. Returns 0 on success; on failure
 /// `hz_win_info` explains.
+/// Give the next Windows program a file of its folder: the disk buffer
+/// holds the path (relative to the .exe's folder), a 0 byte, then the data.
+#[no_mangle]
+pub extern "C" fn hz_win_file() {
+    let buf = std::mem::take(unsafe { &mut *DISK_BUF.0.get() });
+    let k = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..k]).into_owned();
+    m().files.insert(name, buf.get(k + 1..).unwrap_or(&[]).to_vec());
+}
+
+/// Command line of the next Windows program (from the disk buffer).
+#[no_mangle]
+pub extern "C" fn hz_win_cmdline() {
+    let buf = std::mem::take(unsafe { &mut *DISK_BUF.0.get() });
+    m().cmdline = String::from_utf8_lossy(&buf).into_owned();
+}
+
 #[no_mangle]
 pub extern "C" fn hz_win_start() -> u32 {
     let exe = std::mem::take(unsafe { &mut *DISK_BUF.0.get() });
     let mm = m();
-    match mm.start_windows(&exe, "program.exe") {
+    let cmdline = std::mem::take(&mut mm.cmdline);
+    match mm.start_windows(&exe, if cmdline.is_empty() { "program.exe" } else { &cmdline }) {
         Ok(()) => 0,
         Err(e) => {
             unsafe { *NOTE.0.get() = e.into_bytes() };

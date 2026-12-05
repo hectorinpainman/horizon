@@ -41,6 +41,21 @@ export class Machine {
 
   /** Start a Windows x64 program (an .exe file's bytes). Throws with the
    *  loader's explanation if it cannot be loaded. */
+  /** Give the next Windows program a file of its folder (path relative
+   *  to the .exe's folder), and its command line. Call before startWindows. */
+  addFile(path, data) {
+    const name = new TextEncoder().encode(path);
+    const ptr = this.ex.hz_disk_alloc(name.length + 1 + data.length);
+    const mem = new Uint8Array(this.ex.memory.buffer, ptr, name.length + 1 + data.length);
+    mem.set(name); mem[name.length] = 0; mem.set(data, name.length + 1);
+    this.ex.hz_win_file();
+  }
+  cmdline(s) {
+    const b = new TextEncoder().encode(s);
+    const ptr = this.ex.hz_disk_alloc(b.length);
+    new Uint8Array(this.ex.memory.buffer, ptr, b.length).set(b);
+    this.ex.hz_win_cmdline();
+  }
   startWindows(exe) {
     const ptr = this.ex.hz_disk_alloc(exe.length);
     new Uint8Array(this.ex.memory.buffer, ptr, exe.length).set(exe);

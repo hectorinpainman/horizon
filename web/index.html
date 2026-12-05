@@ -97,7 +97,8 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
         <button class="go" id="run" disabled>Run</button>
         <button id="step" disabled>Step</button>
         <button id="stop" disabled>Stop</button>
-        <label class="file-btn">Run your own .exe<input type="file" id="exe" accept=".exe"></label>
+        <label class="file-btn">Run your own .exe<input type="file" id="exe" multiple></label>
+        <label class="file-btn">Run a game folder<input type="file" id="folder" webkitdirectory multiple></label>
       </div>
       <div class="regs mono" id="regs"></div>
       <div class="mono flags" id="flags"></div>
@@ -169,6 +170,17 @@ async function loadProgram() {
   $('winInfo').textContent = '';
   if (name.startsWith('win')) {
     bin = userExe || new Uint8Array(await (await fetch('win/' + name.slice(4) + '.exe')).arrayBuffer());
+    if (userExe) {
+      // the rest of the folder: DLLs and data, relative to the .exe's folder
+      const dir = userPath.split('/').slice(0, -1);
+      for (const [p, data] of Object.entries(userFiles)) {
+        if (p === userPath) continue;
+        const parts = p.split('/');
+        let k = 0; while (k < dir.length && k < parts.length - 1 && parts[k] === dir[k]) k++;
+        m.addFile('../'.repeat(dir.length - k) + parts.slice(k).join('/'), data);
+      }
+      m.cmdline(userPath.split('/').pop());
+    }
     try { m.startWindows(bin); m.realtime(true); try { m.ac = new AudioContext({ sampleRate: 44100 }); } catch {} }
     catch (e) { $('status').textContent = 'Cannot run this program: ' + e.message; $('run').disabled = true; return; }
     $('run').disabled = false;
@@ -305,17 +317,47 @@ function showWinInfo(done) {
   if (done && info.error) parts.push(info.error);
   $('winInfo').textContent = parts.join(' ');
 }
-$('exe').onchange = async () => {
-  const f = $('exe').files[0]; if (!f) return;
-  userExe = new Uint8Array(await f.arrayBuffer());
-  $('exe').value = '';
+let userFiles = {}, userPath = '';
+// Ask which program to start when a folder has several (reuses the dialog).
+function chooseExe(exes) {
+  if (exes.length === 1) return Promise.resolve(exes[0]);
+  return new Promise(done => {
+    $('dlgCap').textContent = 'Which program should start?';
+    $('dlgText').textContent = 'This folder has ' + exes.length + ' programs.';
+    const btns = $('dlgBtns'); btns.replaceChildren();
+    for (const e of [...exes, null]) {
+      const b = document.createElement('button');
+      b.textContent = e ?? 'Cancel';
+      b.onclick = () => { $('dlg').hidden = true; done(e); };
+      btns.append(b);
+    }
+    $('dlg').hidden = false;
+  });
+}
+async function pickFiles(input) {
+  const list = [...input.files]; input.value = '';
+  if (!list.length) return;
+  // paths inside the chosen folder (its own name dropped)
+  const path = f => (f.webkitRelativePath ? f.webkitRelativePath.split('/').slice(1).join('/') : f.name) || f.name;
+  $('status').textContent = 'Reading ' + list.length + ' files…';
+  const files = {};
+  for (const f of list) files[path(f)] = new Uint8Array(await f.arrayBuffer());
+  const exes = Object.keys(files).filter(p => p.toLowerCase().endsWith('.exe')).sort();
+  if (!exes.length) { $('status').textContent = 'No .exe found in what you picked.'; return; }
+  const pick = await chooseExe(exes);
+  if (!pick) { $('status').textContent = 'Cancelled.'; return; }
+  userFiles = files; userPath = pick;
+  const f = { name: pick.split('/').pop() };
+  userExe = files[pick];
   let opt = [...$('prog').options].find(o => o.value === 'win:user');
   if (!opt) { opt = new Option('', 'win:user'); $('prog').add(opt, 1); }
   opt.textContent = 'Your program: ' + f.name;
   $('prog').value = 'win:user';
   running = false; $('run').textContent = 'Run';
   await loadProgram();
-};
+}
+$('exe').onchange = () => pickFiles($('exe'));
+$('folder').onchange = () => pickFiles($('folder'));
 function finish(st) {
   running = false;
   if ($('prog').value.startsWith('win')) showWinInfo(true);

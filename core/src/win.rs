@@ -113,6 +113,9 @@ pub struct WinProcess {
     files: Vec<Option<VFile>>,
     /// Files the program can open (name -> contents). Written files appear here.
     pub vfs: HashMap<String, Vec<u8>>,
+    /// DLLs of the program itself: exports by lower-case name; DllMains.
+    dlls: HashMap<String, HashMap<String, u64>>,
+    dll_inits: Vec<(u64, u64)>,
     /// Extra virtual time from Sleep, in nanoseconds.
     sleep_ns: u64,
     /// Level 2: windows and GDI.
@@ -462,6 +465,12 @@ impl WinProcess {
         let Some(ed) = self.read(mem, base + rva, 40) else { return out };
         let n = u32_at(&ed, 24).unwrap();
         let (funcs, names, ords) = (u32_at(&ed, 28).unwrap(), u32_at(&ed, 32).unwrap(), u32_at(&ed, 36).unwrap());
+        let (ord_base, nfuncs) = (u32_at(&ed, 16).unwrap(), u32_at(&ed, 20).unwrap().min(65536));
+        for k in 0..nfuncs {
+            if let Some(f) = self.read(mem, base + funcs + k * 4, 4).and_then(|b| u32_at(&b, 0)).filter(|&f| f != 0) {
+                out.insert(format!("#{}", ord_base + k), base + f);
+            }
+        }
         for i in 0..n {
             let r = |a: u64, s: usize| self.read(mem, base + a, s);
             let Some(nm) = r(names + i * 4, 4).and_then(|b| u32_at(&b, 0)) else { continue };
@@ -475,7 +484,7 @@ impl WinProcess {
     }
 
     /// Resolve the image's imports against the runtime; unknown ones get stubs.
-    fn imports(&mut self, mem: &mut Memory, base: u64, pe: &Pe, rt: &HashMap<String, u64>, stub_code: &mut Vec<u8>) -> Result<(), String> {
+    fn imports(&mut self, cpu: &Cpu, mem: &mut Memory, base: u64, pe: &Pe, rt: &HashMap<String, u64>, stub_code: &mut Vec<u8>) -> Result<(), String> {
         let (rva, size) = pe.dir(1);
         if size == 0 {
             return Ok(());
@@ -489,6 +498,8 @@ impl WinProcess {
             }
             let dll = String::from_utf8_lossy(&self.cstr(mem, base + name, 256).ok_or("bad import name")?).into_owned();
             let ok_dll = served(&dll);
+            // the program's own DLLs (from its folder) are loaded for real
+            let own = if ok_dll { None } else { self.load_dll(cpu, mem, &dll, rt, stub_code)? };
             let mut k = 0;
             loop {
                 let lookup = base + if ilt != 0 { ilt } else { iat } + k * 8;
@@ -501,7 +512,7 @@ impl WinProcess {
                 } else {
                     String::from_utf8_lossy(&self.cstr(mem, base + (e & 0x7fff_ffff) + 2, 256).ok_or("bad import name")?).into_owned()
                 };
-                let target = if ok_dll { rt.get(&fname).copied() } else { None };
+                let target = if ok_dll { rt.get(&fname).copied() } else { own.as_ref().and_then(|e| e.get(&fname).copied()) };
                 let addr = match target {
                     Some(a) => a,
                     None => {
@@ -517,13 +528,35 @@ impl WinProcess {
                         at
                     }
                 };
-                self.imports.push(Import { dll: dll.clone(), name: fname, provided: target.is_some(), level: level_of(&dll) });
+                let level = if own.is_some() { 1 } else { level_of(&dll) };
+                self.imports.push(Import { dll: dll.clone(), name: fname, provided: target.is_some(), level });
                 self.w64(mem, base + iat + k * 8, addr);
                 k += 1;
             }
             d += 20;
         }
         Ok(())
+    }
+
+    /// Load a DLL shipped with the program (found in its files), bind its
+    /// imports, and queue its DllMain. Returns its exports.
+    fn load_dll(&mut self, cpu: &Cpu, mem: &mut Memory, dll: &str, rt: &HashMap<String, u64>, stub_code: &mut Vec<u8>) -> Result<Option<HashMap<String, u64>>, String> {
+        let key = dll.to_ascii_lowercase();
+        if let Some(e) = self.dlls.get(&key) {
+            return Ok(Some(e.clone()));
+        }
+        let Some(name) = self.vfs.keys().find(|k| *k == &key || k.rsplit('/').next() == Some(key.as_str())).cloned() else { return Ok(None) };
+        let data = self.vfs[&name].clone();
+        let pe = Pe::parse(&data).map_err(|e| format!("{dll}: {e}"))?;
+        let base = self.load_image(cpu, mem, &pe).map_err(|e| format!("{dll}: {e}"))?;
+        self.dlls.insert(key.clone(), HashMap::new()); // guards against import cycles
+        self.imports(cpu, mem, base, &pe, rt, stub_code)?;
+        let ex = self.exports(mem, base, &pe);
+        self.dlls.insert(key, ex.clone());
+        if pe.entry != 0 {
+            self.dll_inits.push((base + pe.entry as u64, base));
+        }
+        Ok(Some(ex))
     }
 
     /// The highest level among imports the runtime does not provide yet
@@ -539,7 +572,7 @@ impl WinProcess {
     // ------------------------------------------------------------ start
 
     /// Load `exe` into a fresh address space and point the CPU at it.
-    pub fn start(cpu: &mut Cpu, mem: &mut Memory, exe: &[u8], cmdline: &str) -> Result<WinProcess, String> {
+    pub fn start(cpu: &mut Cpu, mem: &mut Memory, exe: &[u8], cmdline: &str, files: HashMap<String, Vec<u8>>) -> Result<WinProcess, String> {
         let pe = Pe::parse(exe)?;
         let rtpe = Pe::parse(RUNTIME_DLL).map_err(|e| format!("runtime: {e}"))?;
         let mut p = WinProcess {
@@ -554,7 +587,9 @@ impl WinProcess {
             exit_code: None,
             error: None,
             files: vec![None, None, None],
-            vfs: HashMap::new(),
+            vfs: files.into_iter().map(|(k, v)| (norm_path(&k), v)).collect(),
+            dlls: HashMap::new(),
+            dll_inits: Vec::new(),
             sleep_ns: 0,
             gui: crate::gui::Gui::default(),
             realtime: false,
@@ -583,7 +618,7 @@ impl WinProcess {
         p.map(cpu, mem, STUBS, STUB_PAGES * 4096)?;
         p.regions.insert(STUBS, STUB_PAGES * 4096);
         let mut stubs = Vec::new();
-        p.imports(mem, p.image_base, &pe, &rt, &mut stubs)?;
+        p.imports(cpu, mem, p.image_base, &pe, &rt, &mut stubs)?;
         if stubs.len() > (STUB_PAGES as usize - 1) * 4096 {
             return Err("too many unsupported imports".into());
         }
@@ -613,8 +648,12 @@ impl WinProcess {
 
         // TLS: one block for the single thread
         let mut init_calls: Vec<(u64, bool)> = Vec::new(); // (function, called with DLL arguments)
+        let mut handles: HashMap<u64, u64> = p.dll_inits.iter().copied().collect();
         if let Some(main) = rt.get("DllMainCRTStartup") {
             init_calls.push((*main, true));
+        }
+        for &(f, _) in &p.dll_inits {
+            init_calls.push((f, true));
         }
         let (tls_rva, tls_size) = pe.dir(9);
         if tls_size >= 40 {
@@ -648,7 +687,7 @@ impl WinProcess {
         // start code: initialisers (DllMain-style), then the entry point, then exit
         let mut code: Vec<u8> = vec![0x48, 0x83, 0xec, 0x28]; // sub rsp, 40
         for (f, dll_args) in &init_calls {
-            let handle = if *f >= p.runtime_base && *f < p.runtime_base + rtpe.size { p.runtime_base } else { p.image_base };
+            let handle = if *f >= p.runtime_base && *f < p.runtime_base + rtpe.size { p.runtime_base } else { handles.remove(f).unwrap_or(p.image_base) };
             if *dll_args {
                 code.extend([0x48, 0xb9]);
                 code.extend(handle.to_le_bytes()); // mov rcx, handle
@@ -1466,7 +1505,17 @@ impl WinProcess {
 
 fn norm_path(p: &str) -> String {
     let p = p.replace('\\', "/");
-    let p = p.trim_start_matches("./");
-    let p = p.strip_prefix("C:/").or_else(|| p.strip_prefix("c:/")).unwrap_or(p);
-    p.to_ascii_lowercase()
+    let p = p.strip_prefix("C:/").or_else(|| p.strip_prefix("c:/")).unwrap_or(&p);
+    // resolve "." and ".." (leading ".." stays: files outside the exe's folder)
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
 }

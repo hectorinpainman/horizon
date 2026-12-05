@@ -97,3 +97,15 @@ fn wave_out_and_direct_sound() {
     let ring = &m.win.as_ref().unwrap().audio.ring;
     assert!(ring.iter().any(|f| f[0] > 0x700 && f[0] < 0x900), "{:?}", ring.iter().take(4).collect::<Vec<_>>());
 }
+
+#[test]
+fn program_folder_with_its_own_dll() {
+    let mut m = Machine::new(64 << 20);
+    m.files.insert("engine.dll".into(), include_bytes!("../../win/tests/game/engine.dll").to_vec());
+    m.files.insert("data/level.txt".into(), b"forest\n".to_vec());
+    m.start_windows(include_bytes!("../../win/tests/game/game.exe"), "game.exe").unwrap();
+    m.run(2_000_000_000);
+    let out = String::from_utf8_lossy(&m.cpu.output).into_owned();
+    assert_eq!(out, "started as game.exe\nengine ready 42, 2+3=5\nlevel: forest\n", "{}", report(&m, &out));
+    assert!(m.win.as_ref().unwrap().missing().is_empty());
+}

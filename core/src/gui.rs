@@ -979,7 +979,8 @@ impl Gui {
                 let bpp = u16::from_le_bytes([hdr[14], hdr[15]]);
                 let bht = bhs.unsigned_abs().clamp(1, 4096) as i32;
                 let hsize = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as u64;
-                let pal = if bpp <= 8 { g.read(u(10) + hsize, 4 << bpp).unwrap_or_default() } else { Vec::new() };
+                let comp = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+                let pal = if bpp <= 8 { g.read(u(10) + hsize, 4 << bpp).unwrap_or_default() } else if bpp == 16 && comp == 3 { g.read(u(10) + hsize, 12).unwrap_or_default() } else { Vec::new() };
                 let Some(data) = g.read(u(9), dib_size(bwid, bht, bpp)) else { return 0 };
                 let px = decode_dib(&data, bwid, bht, bpp, bhs < 0, &pal);
                 let Some((buf, bw, bh)) = self.target_mut(hdc) else { return 0 };
@@ -1274,6 +1275,12 @@ fn decode_dib(data: &[u8], w: i32, h: i32, bpp: u16, top_down: bool, pal: &[u8])
                 32 => row.get(x * 4..x * 4 + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])),
                 24 => row.get(x * 3..x * 3 + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])),
                 8 => row.get(x).and_then(|&i| pal.get(i as usize * 4..i as usize * 4 + 3)).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])),
+                16 => row.get(x * 2..x * 2 + 2).map(|b| {
+                    let v = u16::from_le_bytes([b[0], b[1]]) as u32;
+                    // BI_BITFIELDS 5-6-5 (red mask 0xf800) or the default 5-5-5
+                    let (r, g, bl) = if pal.get(0..2) == Some(&[0x00, 0xf8]) { (v >> 11 & 31, v >> 5 & 63, v & 31) } else { (v >> 10 & 31, (v >> 5 & 31) << 1 | 1, v & 31) };
+                    (r * 255 / 31) << 16 | (g * 255 / 63) << 8 | bl * 255 / 31
+                }),
                 _ => None,
             };
             px[y * w as usize + x] = 0xff00_0000 | v.unwrap_or(0);
