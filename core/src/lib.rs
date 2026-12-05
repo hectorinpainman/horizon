@@ -517,6 +517,8 @@ fn m() -> &'static mut Machine {
 /// Create a machine with `mem_size` bytes of RAM. Returns a pointer to guest RAM.
 #[no_mangle]
 pub extern "C" fn hz_init(mem_size: u32) -> *mut u8 {
+    // free the old machine first so its memory can be reused
+    unsafe { *MACHINE.0.get() = None };
     unsafe { *MACHINE.0.get() = Some(Machine::new(mem_size as usize)) };
     m().mem.as_mut_ptr()
 }

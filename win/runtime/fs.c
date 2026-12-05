@@ -121,3 +121,15 @@ API long SHGetFolderPathA(void *w, int c, HANDLE t, u32 f, char *out) { (void)w;
 API long SHGetFolderPathW(void *w, int c, HANDLE t, u32 f, u16 *out) { char a[260]; long r = SHGetFolderPathA(w, c, t, f, a); if (!r) fa2w(a, out, 260); return r; }
 API BOOL SHGetSpecialFolderPathA(void *w, char *out, int c, BOOL make) { return SHGetFolderPathA(w, c | (make ? 0x8000 : 0), 0, 0, out) == 0; }
 API BOOL SHGetSpecialFolderPathW(void *w, u16 *out, int c, BOOL make) { return SHGetFolderPathW(w, c | (make ? 0x8000 : 0), 0, 0, out) == 0; }
+
+/* memory as set by the virtual PC's specs */
+static int mem_status(u8 *m) {
+    u64 total = hc(110, 0, 0, 0, 0), avail = hc(110, 1, 0, 0, 0);
+    u64 *q = (u64 *)(m + 8);
+    *(u32 *)(m + 4) = (u32)(100 - avail * 100 / (total ? total : 1));
+    q[0] = total; q[1] = avail; q[2] = total * 2; q[3] = avail * 2;
+    q[4] = 0x7FFFFFFE0000ull; q[5] = 0x7FFF00000000ull;
+    return 1;
+}
+API BOOL GlobalMemoryStatusEx(void *m) { mem_status(m); *(u64 *)((u8 *)m + 56) = 0; return 1; }
+API void GlobalMemoryStatus(void *m) { mem_status(m); }

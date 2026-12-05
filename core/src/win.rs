@@ -1227,6 +1227,11 @@ impl WinProcess {
                     None => 0,
                 }
             }
+            110 => {
+                // memory: 0 total, 1 free (physical, from the chosen specs)
+                let total = mem.size() as u64;
+                if a[0] == 0 { total } else { total.saturating_sub(self.next_frame) }
+            }
             _ => u64::MAX,
         };
         self.ret(cpu, r)

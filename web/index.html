@@ -90,6 +90,12 @@ pre{margin:0;background:#0d0f11;color:#d7e3d9;border-radius:8px;padding:12px;hei
           <option value="bench">bench: 200M-instruction hot loop</option>
           <option value="smc">smc: self-modifying code</option>
         </select>
+        <select id="spec" aria-label="Virtual PC specs" title="Memory and CPU share for Windows programs">
+          <option value="light">Light: 64 MB, 50% CPU</option>
+          <option value="balanced">Balanced: 128 MB, 75% CPU</option>
+          <option value="high">High: 256 MB, 90% CPU</option>
+          <option value="max">Max: 512 MB, 95% CPU</option>
+        </select>
         <select id="mode" aria-label="Execution mode">
           <option value="jit" selected>JIT on</option>
           <option value="interp">Interpreter only</option>
@@ -148,6 +154,11 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const FLAGS = [['CF',0],['PF',2],['ZF',6],['SF',7],['OF',11]];
 const RAM = 4 * 1024 * 1024;
+// Virtual PC specs for Windows programs: memory, and how much of each
+// 16 ms frame the emulator may use (the rest keeps the page responsive).
+const SPECS = { light: [64, 8], balanced: [128, 12], high: [256, 14.5], max: [512, 15.2] };
+const spec = () => SPECS[$('spec').value] || SPECS.balanced;
+try { const s = localStorage.getItem('hz-spec'); if (s && SPECS[s]) $('spec').value = s; else $('spec').value = 'balanced'; } catch { $('spec').value = 'balanced'; }
 let ex = null, m = null, running = false, prev = [];
 const hex = v => '0x' + v.toString(16).padStart(16, '0');
 
@@ -165,7 +176,12 @@ async function start() {
 async function loadProgram() {
   if (!ex) return;
   const name = $('prog').value;
-  m = new Machine(ex, { ram: name === 'os' ? 16 << 20 : name.startsWith('win') ? 64 << 20 : RAM, jit: $('mode').value === 'jit' });
+  try {
+    m = new Machine(ex, { ram: name === 'os' ? 16 << 20 : name.startsWith('win') ? spec()[0] << 20 : RAM, jit: $('mode').value === 'jit' });
+  } catch (e) {
+    $('status').textContent = 'This device could not give ' + spec()[0] + ' MB to the virtual PC. Pick lower specs.';
+    $('run').disabled = true; return;
+  }
   let bin;
   $('winInfo').textContent = '';
   if (name.startsWith('win')) {
@@ -378,7 +394,7 @@ $('run').onclick = async () => {
   const loop = () => {
     if (!running) { render(); finish(m.status()); return; }
     if (isWin()) m.pads();
-    const st = m.run(12);
+    const st = m.run(isWin() ? spec()[1] : 12);
     if (isWin()) m.audio();
     const now = performance.now();
     if (now - lastShow > 100 || st !== 0) {
@@ -396,6 +412,7 @@ $('run').onclick = async () => {
 };
 $('stop').onclick = () => { running = false; };
 $('step').onclick = () => { const st = ex.hz_run(1); render(); m.drain(); if (st !== 0) finish(st); else $('status').textContent = 'Stepped one instruction.'; };
+$('spec').onchange = () => { try { localStorage.setItem('hz-spec', $('spec').value); } catch {} running = false; $('run').textContent = 'Run'; loadProgram(); };
 $('prog').onchange = () => { if ($('prog').value !== 'win:user') userExe = null; running = false; $('run').textContent = 'Run'; loadProgram(); };
 $('mode').onchange = () => { running = false; $('run').textContent = 'Run'; loadProgram(); };
 
