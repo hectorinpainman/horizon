@@ -189,7 +189,7 @@ async function loadProgram() {
     $('run').disabled = true; return;
   }
   let bin;
-  $('winInfo').textContent = '';
+  $('winInfo').textContent = ''; delete $('winInfo').dataset.deps;
   if (name.startsWith('win')) {
     bin = userExe || new Uint8Array(await (await fetch('win/' + name.slice(4) + '.exe')).arrayBuffer());
     if (userExe) {
@@ -203,6 +203,26 @@ async function loadProgram() {
       }
       m.cmdline(userPath.split('/').pop());
     }
+    // dependencies: DLLs it imports that are neither provided nor in its
+    // folder are fetched from vendor/deps on demand (and theirs in turn)
+    const have = new Set(Object.keys(userExe ? userFiles : {}).map(p => p.split('/').pop().toLowerCase()));
+    const queue = [bin, ...Object.entries(userExe ? userFiles : {}).filter(([p]) => p.toLowerCase().endsWith('.dll')).map(([, d]) => d)];
+    const fetched = [];
+    while (queue.length) {
+      for (const n of m.peImports(queue.pop())) {
+        if (have.has(n)) continue;
+        have.add(n);
+        try {
+          const r = await fetch('vendor/deps/' + n);
+          if (!r.ok) continue;
+          const d = new Uint8Array(await r.arrayBuffer());
+          if (d[0] !== 0x4d || d[1] !== 0x5a) continue; // not a DLL (e.g. a 404 page)
+          m.addFile('C:/Windows/System32/' + n, d);
+          fetched.push(n); queue.push(d);
+        } catch {}
+      }
+    }
+    if (fetched.length) $('winInfo').dataset.deps = fetched.join(', ');
     try { m.startWindows(bin); m.realtime(true); try { m.ac = new AudioContext({ sampleRate: 44100 }); } catch {} }
     catch (e) { $('status').textContent = 'Cannot run this program: ' + e.message; $('run').disabled = true; return; }
     $('run').disabled = false;
@@ -355,6 +375,7 @@ function showWinInfo(done) {
   const info = m.winInfo();
   if (!info.loaded) return;
   const parts = ['Windows compatibility level needed: ' + info.level + ' (HORIZON provides up to level ' + info.provided + ').'];
+  if ($('winInfo').dataset.deps) parts.push('Fetched dependencies: ' + $('winInfo').dataset.deps + '.');
   if (info.missing.length) {
     // grouped by DLL so it is clear what the program needs
     const by = {};

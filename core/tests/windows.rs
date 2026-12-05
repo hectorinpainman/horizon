@@ -111,3 +111,11 @@ fn program_folder_with_its_own_dll() {
     assert!(m.win.as_ref().unwrap().vfs.contains_key("c:/users/player/appdata/roaming/mygame/save.dat"));
     assert!(m.win.as_ref().unwrap().missing().is_empty());
 }
+
+#[test]
+fn import_scan_lists_dlls_to_fetch() {
+    let pe = horizon_core::win::Pe::parse(include_bytes!("../../win/tests/game/game.exe")).unwrap();
+    let dlls = pe.import_dlls();
+    assert!(dlls.contains(&"engine.dll".to_string()), "{dlls:?}");
+    assert!(dlls.iter().any(|d| d == "kernel32.dll"));
+}

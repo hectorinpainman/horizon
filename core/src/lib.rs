@@ -873,6 +873,22 @@ pub extern "C" fn hz_net_note_len() -> u32 {
 
 // ---- Milestone 5: Windows programs ----
 
+/// DLLs a PE file (in the disk buffer) imports that the runtime does not
+/// provide: newline-separated in the note (see hz_note_ptr); returns length.
+#[no_mangle]
+pub extern "C" fn hz_pe_imports() -> u32 {
+    let d = std::mem::take(unsafe { &mut *DISK_BUF.0.get() });
+    let list = win::Pe::parse(&d).map(|pe| pe.import_dlls()).unwrap_or_default();
+    let s: Vec<String> = list.into_iter().filter(|n| !win::served(n)).collect();
+    unsafe { *NOTE.0.get() = s.join("\n").into_bytes() };
+    unsafe { (*NOTE.0.get()).len() as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn hz_note_ptr() -> *const u8 {
+    unsafe { (*NOTE.0.get()).as_ptr() }
+}
+
 /// Start the Windows program in the upload buffer (see `hz_disk_alloc`).
 /// The command line is the program's name. Returns 0 on success; on failure
 /// `hz_win_info` explains.

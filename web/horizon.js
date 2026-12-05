@@ -50,6 +50,14 @@ export class Machine {
     mem.set(name); mem[name.length] = 0; mem.set(data, name.length + 1);
     this.ex.hz_win_file();
   }
+  /** DLLs a Windows file imports that HORIZON does not provide itself. */
+  peImports(data) {
+    const ptr = this.ex.hz_disk_alloc(data.length);
+    new Uint8Array(this.ex.memory.buffer, ptr, data.length).set(data);
+    const n = this.ex.hz_pe_imports();
+    const s = new TextDecoder().decode(new Uint8Array(this.ex.memory.buffer, this.ex.hz_note_ptr(), n));
+    return s ? s.split('\n') : [];
+  }
   cmdline(s) {
     const b = new TextEncoder().encode(s);
     const ptr = this.ex.hz_disk_alloc(b.length);

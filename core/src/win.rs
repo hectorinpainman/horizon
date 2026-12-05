@@ -65,7 +65,7 @@ pub const RUNTIME_DLL: &[u8] = include_bytes!("../../win/runtime/hzrt.dll");
 pub const PROVIDED_LEVEL: u8 = 2;
 
 /// DLLs whose functions the HORIZON runtime provides (levels 1 and 2).
-fn served(dll: &str) -> bool {
+pub fn served(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
     matches!(d.as_str(), "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll" | "dinput8.dll" | "dinput.dll" | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll" | "winmm.dll" | "dsound.dll")
         || d.starts_with("api-ms-win-crt-")
@@ -307,6 +307,36 @@ impl<'a> Pe<'a> {
     fn dir(&self, i: usize) -> (u64, u64) {
         let o = self.pe + 24 + 112 + i * 8;
         (u32_at(self.d, o).unwrap_or(0), u32_at(self.d, o + 4).unwrap_or(0))
+    }
+
+    /// Names of the DLLs this file imports (normal and delay-loaded),
+    /// lower case, read straight from the file.
+    pub fn import_dlls(&self) -> Vec<String> {
+        let secs = self.sections();
+        let off = |rva: u64| secs.iter().find(|s| rva >= s.0 && rva < s.0 + s.1.max(s.3)).map(|s| (rva - s.0 + s.2) as usize);
+        let name = |rva: u64| -> Option<String> {
+            let o = off(rva)?;
+            let end = self.d.get(o..)?.iter().position(|&b| b == 0)?;
+            Some(String::from_utf8_lossy(&self.d[o..o + end]).to_ascii_lowercase())
+        };
+        let mut out = Vec::new();
+        for (dir, size, name_at) in [(1usize, 20usize, 12usize), (13, 32, 4)] {
+            let (rva, len) = self.dir(dir);
+            let Some(mut o) = off(rva).filter(|_| len > 0) else { continue };
+            for _ in 0..4096 {
+                let Some(n) = u32_at(self.d, o + name_at) else { break };
+                if n == 0 {
+                    break;
+                }
+                if let Some(nm) = name(n) {
+                    if !out.contains(&nm) {
+                        out.push(nm);
+                    }
+                }
+                o += size;
+            }
+        }
+        out
     }
 
     /// Sections: (rva, virtual size, file offset, file size).
